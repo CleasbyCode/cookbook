@@ -22,18 +22,24 @@ including `urllib3` and `idna`, whose behaviour the SSRF/TLS layer relies on:
 python3 -m pip install -r requirements.txt
 ```
 
-These are selected pins, not a complete dependency lock: `certifi`,
-`charset-normalizer`, `soupsieve`, and `typing-extensions` can still vary
-within their dependencies' allowed ranges. Fully repeatable installs require
+These are selected pins, not a complete dependency lock: `certifi` and
+`charset-normalizer` can still vary within their dependencies' allowed
+ranges. Fully repeatable installs require
 locking those transitive dependencies and recording the target environment.
 
 The pins include urllib3 2.8.0 for bounded streaming decompression and safe
 chunked reads, requests 2.34.2 and idna 3.20 with their security fixes, and
 Pillow 13.0.0, whose image-decoder security fixes cover the og:image
-thumbnails fetched from linked sites. Older or unrecognized urllib3 releases
-refuse compressed responses before reading them. Accepted response codings are
+thumbnails fetched from linked sites. With an older or unrecognized urllib3
+release, the script refuses compressed responses before reading them. Accepted response codings are
 identity, gzip/x-gzip and deflate; unsupported codings use the existing error
 or link-card fallback path.
+
+A link card's page with no byte-order mark and no declared charset is tried
+as UTF-8 first, then by its XML declaration's `encoding=`; only if neither
+decodes it is the charset guessed statistically with `chardet` 7.7.0.
+Without it the script falls back to `charset-normalizer`, which Requests
+installs but which misreads East Asian pages.
 
 Credentials
 -----------
@@ -95,9 +101,11 @@ For the full list of options and arguments:
 python3 create_bsky_post.py --help
 ```
 
-`--verbose` prints the complete pending record before it is sent and, when it
-is available within the response limits, the server's error response to a
-failed `createRecord` — the quickest way to inspect the facets and
+On success the script prints the new post's `uri` and `cid` as JSON.
+`--verbose` prints the complete pending record before it is sent and the
+server's error response to a failed `createRecord` (compact JSON, cut at
+64 KiB with a count of what was left out; a body that could not be read
+within the response limits is reported as such) — the quickest way to inspect the facets and
 embeds the script built for you. It is not a dry run: the post is still
 published.
 
@@ -136,10 +144,14 @@ revocation fails it warns, and the session may remain valid until it expires.
 | `--record-service-url` | `ATP_RECORD_SERVICE_HOST` | `https://public.api.bsky.app` |
 
 Replies and quotes are looked up through the record service rather than your
-own PDS, so you can reference posts hosted anywhere in the network. Both URLs
+own PDS, so you can reference posts hosted anywhere in the network. A handle
+in a `--reply-to` or `--embed-ref` link is resolved to a DID by your own PDS
+first, so the record service can only answer for that account. Both URLs
 must be HTTPS and must be a bare scheme and host. `--allow-insecure-pds`
-permits plain HTTP for local development, and only for `localhost`/loopback
-addresses.
+permits plain HTTP for local development, and only for `localhost` itself or
+a loopback IP literal such as `127.0.0.1` or `[::1]`: any other name
+(`localhost.`, `pds.localhost`, even `127.0.0.1.`) may be looked up in DNS,
+which could send your app password, unencrypted, somewhere else.
 
 Tests
 -----
@@ -151,12 +163,20 @@ The script ships with its own network-free test suite,
 python3 create_bsky_post.py --self-test   # or: python3 test_create_bsky_post.py
 ```
 
-`run_bsky_tests.sh`, in the `tests/` directory of the C++ source tree, runs
-that suite under both normal and optimized (`python3 -O`) Python, and checks
-that no `assert` statements have crept in that optimization would strip — an
-`assert` in a self-test would silently stop testing anything under `-O`.
-It also runs the documentation-excerpt checker, its regression tests, and the
-Rust mirror comparison.
+`run_bsky_tests.sh`, in the jdvrif repository's `tests/` directory (it finds
+`bsky/` from there or from `src/tests/`), runs that suite under both normal
+and optimized (`python3 -O`) Python, and checks that no `assert` statements
+have crept in that optimization would strip — an `assert` in a self-test
+would silently stop testing anything under `-O`. It also runs the
+documentation-excerpt checker and its regression tests
+(`tests/test_bsky_doc_excerpts.py`), and, where the Rust port's copy of
+`bsky/` is present, checks that the two copies are byte-identical. Without
+it, the suite runs both ways from this directory:
+
+```shell
+python3 create_bsky_post.py --self-test
+python3 -O create_bsky_post.py --self-test
+```
 
 The companion walkthrough quotes this script directly. The documentation
 check that keeps the two from drifting apart can also be run on its own:
@@ -180,15 +200,20 @@ What the hardening covers
 * **SSRF.** For every attacker-influenced fetch (the embed page, its
   redirects, its `og:image`), DNS is resolved once, every answer must be a
   public unicast address, and the connection is pinned to the validated IP
-  while TLS still authenticates the original hostname.
+  while TLS still authenticates the original hostname. These fetches use only
+  the scheme's default port (443 or 80), so a page cannot aim requests at
+  SSH, mail or database ports; the PDS and record-service URLs keep any port.
 * **Redirects.** Never followed automatically; each of at most 3 hops is
-  revalidated from scratch, HTTPS-to-HTTP downgrades are refused, and
-  credential-bearing requests refuse redirects entirely. Redirect responses
-  are closed unread before Requests can buffer their bodies.
+  revalidated from scratch, only 301/302/303/307/308 count as redirects
+  (another 3xx, such as 305 Use Proxy, is refused), HTTPS-to-HTTP downgrades
+  are refused, and credential-bearing requests refuse redirects entirely.
+  Redirect responses are closed unread before Requests can buffer their
+  bodies.
 * **Resource limits.** Wall-clock deadlines on every network operation, with
   size caps applied to decoded bytes so a compressed body cannot inflate past
-  them. Each request gets its own HTTP session, so a call abandoned at its
-  deadline can never disturb a later one.
+  them. An HTTP session serves one request at a time, and one whose call was
+  abandoned at its deadline is never reused, so it can never disturb a later
+  request.
 * **Input validation.** AT URIs, record CIDs, handles, BCP 47 language tags
   and URLs are all checked before use. Image files are refused if the final
   path component is a symlink or the file is not a regular file, and are
@@ -197,17 +222,29 @@ What the hardening covers
   decoder construction. A post's images are fully decoded in one separate
   process, allowed 15 seconds for start-up plus five seconds per image; where
   Python's `resource` module is available it also sets a 768 MiB address-space
-  limit (enforced on Linux; not, as far as we know, on macOS) and CPU and
-  output-file limits. Animation is capped at 100 frames and 80 million total
+  limit (enforced on Linux; skipped on macOS, which does not enforce it) and
+  CPU, output-file and zero core-dump limits, never loosening a stricter
+  limit the script already runs under. Pillow's own decompression-bomb limit
+  is lowered to the same 40 million pixels, which also bounds a GIF frame
+  that grows the canvas. Animation is capped at 100 frames and 80 million total
   decoded pixels. EXIF orientation determines display dimensions, while the
   original bytes are uploaded unchanged.
 * **Output safety.** Error text that came from the network — an XRPC error
-  message, an HTTP reason phrase — is printed with control characters escaped,
-  so a hostile server cannot rewrite your terminal or forge a prompt asking
-  you to re-enter your app password.
+  message, a refused response header, a library exception message — is
+  printed with control characters,
+  Unicode line separators and bidirectional controls escaped, so a hostile
+  server cannot rewrite your terminal, reorder what a line shows, or forge a
+  prompt asking you to re-enter your app password. Line breaks in error text
+  are escaped, so the `Error:` line stays one line (only the script's own
+  hints and usage guidance follow on lines of their own), and URI errors
+  never quote a link's credentials or path.
 * **Graceful degradation.** A failed thumbnail, an unreadable or non-HTML
   embed page, or an unresolvable mention costs you that one feature, never the
   post. Mention lookups run concurrently under one shared deadline.
+* **Concurrent assembly.** Mention lookups, the reply and quote lookups, and
+  the image uploads or link card run at the same time, and multiple images
+  upload in parallel, so a post waits for the slowest step instead of the sum
+  of all of them.
 
 Credits
 -------
