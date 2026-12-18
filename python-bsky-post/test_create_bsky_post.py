@@ -31,14 +31,46 @@ globals().update(
 
 # The script imports these only where it uses them.
 import contextlib
+import importlib
+import io
 import subprocess
 import types
+import warnings
+from unittest.mock import patch
 from PIL import Image, ImageFile
+
+# Exercise child-only functions directly without loading them in the posting module.
+_PREFLIGHTED_FORMATS = None
+exec(_IMAGE_PREFLIGHT_SOURCE + _IMAGE_DECODER_SOURCE, globals())
+
+
+def _encode_image_batch(images: List[bytes]) -> bytes:
+    return b"".join(len(image).to_bytes(4, "big") + image for image in images)
+
+
+def _public_url_addresses(url):
+    parsed, _, addresses = bsky._resolve_public_url(url)
+    return parsed, addresses
+
+
+def _resolved(parsed, addresses):
+    return parsed, _ascii_hostname(parsed.hostname or ""), addresses
+
+
+@contextmanager
+def _record_fixture(fetch):
+    def response(_method, url, *, params, **kwargs):
+        uri = "at://{repo}/{collection}/{rkey}".format(**params)
+        return contextlib.nullcontext(_FakeJsonResponse(200, fetch(url.split("/xrpc/")[0], uri)))
+
+    with _patched_globals(_open_api_response=response):
+        yield
 
 
 # Test helpers over the script's card parsing (no production caller needs them).
 def _meta_contents(head_text: str, keys: tuple[str, ...]) -> Dict[str, str]:
-    return _card_metadata(head_text, keys)[0]
+    meta, _ = _card_metadata(head_text)
+    return {key: meta.get(key.lower(), "") for key in keys}
 
 
 def _meta_content(head_text: str, property_name: str) -> str:
@@ -806,7 +838,7 @@ def test_open_pinned_response_uses_validated_ip():
 
         def fake_resolver(requested: str, url=url, addresses=addresses):
             _check_equal(requested, url)
-            return urlparse(requested), list(addresses)
+            return _resolved(urlparse(requested), list(addresses))
 
         def fake_session_factory():
             session = FakeSession()
@@ -817,7 +849,7 @@ def test_open_pinned_response_uses_validated_ip():
                 )
             return session
 
-        with _patched_globals(_public_url_addresses=fake_resolver), _patched_globals(
+        with _patched_globals(_resolve_public_url=fake_resolver), _patched_globals(
             _NoRedirectSession=fake_session_factory
         ):
             with _open_pinned_response(url, timeout=9) as response:
@@ -1117,32 +1149,6 @@ def test_low_severity_hardening_batch():
                  "8.8.8.8", "2606:4700:4700::1111"):
         _ascii_hostname(host)
 
-    # --verbose prints an error body compactly and boundedly, however nested.
-    for body, limit in ((_nested_list(5_000), 10_001), ("x" * 1_000_000, None),
-                        (_nested_list(200_000), None)):
-        with _patched_attr(sys, "stderr", io.StringIO()) as stderr:
-            _print_verbose_error_body(body)
-        printed = stderr.getvalue()
-        _check(len(printed) <= MAX_VERBOSE_ERROR_BODY_CHARS + 64, str(len(printed)))
-        _check_equal(printed.count("\n"), 1)
-        if limit is not None:
-            _check_equal(len(printed), limit + 1)
-    # Past the cap, the cut is marked with what was left out.
-    with _patched_attr(sys, "stderr", io.StringIO()) as stderr:
-        _print_verbose_error_body("x" * MAX_VERBOSE_ERROR_BODY_CHARS)
-    _check(stderr.getvalue().endswith("… (2 more characters)\n"), stderr.getvalue()[-40:])
-    # A body that could not be read is said so, not printed as a bare "null".
-    with _patched_attr(sys, "stderr", io.StringIO()) as stderr:
-        _print_verbose_error_body(None)
-    _check_equal(stderr.getvalue(), "<error body could not be read>\n")
-
-
-def _nested_list(depth: int) -> Any:
-    nested: Any = 0
-    for _ in range(depth):
-        nested = [nested]
-    return nested
-
 
 def test_url_for_log_output_is_terminal_safe():
     """Every caller may print _url_for_log's result as it is."""
@@ -1263,12 +1269,9 @@ def test_external_fetches_use_only_default_ports():
         _check("port 6379" in stderr.getvalue())
         _check_equal(fetched, ["https://93.184.216.34/page"])
 
-        # So does an --embed-url naming one: the card keeps just the URL.
         fetched.clear()
-        with _patched_attr(sys, "stderr", io.StringIO()) as stderr:
-            embed = fetch_embed_url_card("https://pds.example", "token", "https://example.com:22/")
-        _check_equal(embed["external"], {"uri": "https://example.com:22/", "title": "", "description": ""})
-        _check("port 22" in stderr.getvalue())
+        with _check_raises(_DestinationRejected, "prohibited original URL", contains="port 22"):
+            fetch_embed_url_card("https://pds.example", "token", "https://example.com:22/")
         _check_equal(fetched, [])
 
     # Service URLs are the operator's choice and keep their port.
@@ -1333,7 +1336,7 @@ def _local_tls_server(hostname: str) -> Iterator[Optional[tuple[int, str]]]:
 def test_pinned_adapter_keeps_tls_state_private():
     import requests.adapters as requests_adapters
 
-    shared = requests_adapters._preloaded_ssl_context
+    shared = getattr(requests_adapters, "_preloaded_ssl_context", None)
     first, second = _PinnedHTTPSAdapter("example.com"), _PinnedHTTPSAdapter("example.com")
     for adapter in (first, second):
         context = adapter.poolmanager.connection_pool_kw["ssl_context"]
@@ -1446,8 +1449,8 @@ def test_pinned_response_reuses_context_only_after_clean_close():
         return ok
 
     pool = _PinnedSslContextPool()
-    addresses = lambda url: (urlparse(url), ["93.184.216.34", "93.184.216.35"])
-    with _patched_globals(_PINNED_SSL_CONTEXTS=pool, _public_url_addresses=addresses):
+    addresses = lambda url: _resolved(urlparse(url), ["93.184.216.34", "93.184.216.35"])
+    with _patched_globals(_PINNED_SSL_CONTEXTS=pool, _resolve_public_url=addresses):
         # A refused first address and a clean finish: one context throughout.
         with _patched_globals(_new_session=opener(refused, lambda: ok)):
             with _open_pinned_response("https://example.com/", 5) as response:
@@ -1546,7 +1549,7 @@ def test_pinned_connect_timeout_leaves_time_for_other_addresses():
     addresses = ["2001:db8::1", "192.0.2.1", "2001:db8::2"]
     with _patched_globals(
         _new_session=FakeSession,
-        _public_url_addresses=lambda url: (urlparse(url), addresses),
+        _resolve_public_url=lambda url: _resolved(urlparse(url), addresses),
     ), _check_raises(requests.RequestException, "expected every address to fail"):
         with _open_pinned_response("https://example.com/", 10):
             pass
@@ -1555,7 +1558,7 @@ def test_pinned_connect_timeout_leaves_time_for_other_addresses():
     timeouts.clear()
     with _patched_globals(
         _new_session=FakeSession,
-        _public_url_addresses=lambda url: (urlparse(url), addresses[:1]),
+        _resolve_public_url=lambda url: _resolved(urlparse(url), addresses[:1]),
     ), _check_raises(requests.RequestException, "expected the address to fail"):
         with _open_pinned_response("https://example.com/", 10):
             pass
@@ -1567,7 +1570,7 @@ def test_pinned_connect_timeout_leaves_time_for_other_addresses():
         timeouts.clear()
         with _patched_globals(
             _new_session=FakeSession,
-            _public_url_addresses=lambda url, found=found: (urlparse(url), found),
+            _resolve_public_url=lambda url, found=found: _resolved(urlparse(url), found),
         ), _check_raises(requests.RequestException, "expected every address to fail"):
             with _open_pinned_response("https://example.com/", budget):
                 pass
@@ -1630,7 +1633,7 @@ def test_blackholed_first_address_falls_back_in_time():
         started = time.monotonic()
         with _patched_globals(
             DOWNLOAD_CONNECT_ATTEMPT_SECONDS=0.5,
-            _public_url_addresses=lambda url: (urlparse(url), ["127.0.0.2", "127.0.0.1"]),
+            _resolve_public_url=lambda url: _resolved(urlparse(url), ["127.0.0.2", "127.0.0.1"]),
         ):
             body, _, _ = _safe_download(f"http://example.com:{port}/", 1000, timeout=5)
         elapsed = time.monotonic() - started
@@ -1642,7 +1645,7 @@ def test_blackholed_first_address_falls_back_in_time():
         # use it all up.
         started = time.monotonic()
         with _patched_globals(
-            _public_url_addresses=lambda url: (urlparse(url), ["127.0.0.2", "127.0.0.1"]),
+            _resolve_public_url=lambda url: _resolved(urlparse(url), ["127.0.0.2", "127.0.0.1"]),
         ):
             body, _, _ = _safe_download(f"http://example.com:{port}/", 1000, timeout=1.5)
         elapsed = time.monotonic() - started
@@ -1789,7 +1792,7 @@ def test_login_failure_reports_server_error():
 
     _check("HTTP 401" in message, message)
     _check("AuthFactorTokenRequired" in message, message)
-    _check("sign in code has been sent" in message, message)
+    _check("sign in code has been sent" not in message, message)
     # The remedy matters more than the error name for this one. It is kept
     # apart, so it alone is printed on a line of its own.
     _check("app-passwords" in (error.hint or ""), str(error.hint))
@@ -1857,7 +1860,7 @@ def test_thumbnail_failures_are_non_fatal():
         raise DeadlineExceeded("timed out")
 
     try:
-        vars(bsky)["inspect_image"] = lambda *_a: {
+        vars(bsky)["inspect_image"] = lambda *_a, **_k: {
             "width": 1,
             "height": 1,
             "mimetype": "image/png",
@@ -2103,10 +2106,10 @@ def test_oversized_animation_refused_before_any_frame_decodes():
 
     with _patched_attr(ImageFile.ImageFile, "load", counting_load):
         for image_format, data in animations.items():
-            with _patched_globals(MAX_IMAGE_DECODED_PIXELS=4 * 3 * 3):
+            with patch.dict(globals(), MAX_IMAGE_DECODED_PIXELS=4 * 3 * 3):
                 _check_equal(_inspect_image_decoded(data)["width"], 4)
             loads.clear()
-            with _patched_globals(MAX_IMAGE_DECODED_PIXELS=4 * 3 * 3 - 1):
+            with patch.dict(globals(), MAX_IMAGE_DECODED_PIXELS=4 * 3 * 3 - 1):
                 with _check_raises(ValueError, f"oversized {image_format} animation accepted",
                                    contains="decoded-pixel limit"):
                     _inspect_image_decoded(data)
@@ -2174,7 +2177,7 @@ def test_inspect_image_animation_budgets():
     })
     # Exercise the actual decoder loop with a small equivalent pixel budget.
     # The production worker passes the same immutable input to this function.
-    with _patched_globals(MAX_IMAGE_DECODED_PIXELS=12), _check_raises(
+    with patch.dict(globals(), MAX_IMAGE_DECODED_PIXELS=12), _check_raises(
         ValueError, "animation exceeded its decoded-pixel budget", contains="decoded-pixel limit"
     ):
         _inspect_image_decoded(animated)
@@ -2204,7 +2207,7 @@ def test_inspect_image_worker_timeout_reaps_process_without_credentials():
     with _patched_attr(os, "environ", test_environment), _patched_attr(
         subprocess, "Popen", recording_popen
     ), _patched_globals(
-        _image_worker_program=lambda: "import time; time.sleep(30)",
+        _image_worker_program=lambda *_: "import time; time.sleep(30)",
         MAX_IMAGE_DECODE_SECONDS=0.1,
         MAX_IMAGE_WORKER_STARTUP_SECONDS=0,
     ), _check_raises(ValueError, "image worker exceeded its deadline", contains="time limit"):
@@ -2248,8 +2251,8 @@ def test_inspect_image_worker_storage_failures_skip_thumbnail():
             return FailedReply(stage)
 
         card: Dict = {}
-        with _patched_attr(tempfile, "TemporaryFile", failed_temporary_file), _patched_attr(
-            subprocess, "run", lambda *_a, **_k: type("Completed", (), {"returncode": 0})()
+        with _patched_attr(tempfile, "TemporaryFile", failed_temporary_file), _patched_globals(
+            _stream_images_to_worker_process=lambda *_a, **_k: 0
         ), _patched_globals(_safe_download=fake_download, upload_file=forbidden_upload):
             with _check_raises(ValueError, f"worker {stage} failure escaped validation"):
                 inspect_image(encoded, "test.png")
@@ -2578,9 +2581,9 @@ def test_deeply_nested_worker_reply_is_refused():
     # Plain malformed replies still fail the same way.
     for reply in nested + [b"", b"not json", b"\xff\xfe{}", b'{"results": [1, 2']:
 
-        def worker_replying(*_args, stdout, **_kwargs):
-            stdout.write(reply)
-            return type("Completed", (), {"returncode": 0})()
+        def worker_replying(*_args, **kwargs):
+            kwargs["reply"].write(reply)
+            return 0
 
         def forbidden_upload(*_args, **_kwargs):
             raise AssertionError("an unvalidated thumbnail was uploaded")
@@ -2588,7 +2591,7 @@ def test_deeply_nested_worker_reply_is_refused():
         def fake_download(*_args, **_kwargs):
             return encoded, "https://cdn.example/thumb.png", "image/png"
 
-        with _patched_attr(subprocess, "run", worker_replying):
+        with _patched_globals(_stream_images_to_worker_process=worker_replying):
             with _check_raises(ValueError, "a nested reply escaped validation",
                                contains="Image decoder returned a non-JSON response"):
                 inspect_image(encoded, "test.png")
@@ -2663,7 +2666,7 @@ def test_gif_frame_canvas_is_bounded_by_the_pixel_limit():
 def test_image_worker_ignores_caller_directory_modules():
     buf = io.BytesIO()
     Image.new("RGB", (2, 3)).save(buf, format="PNG")
-    original_run = subprocess.run
+    original_popen = subprocess.Popen
     with tempfile.TemporaryDirectory() as directory:
         # The main script imports relative to its own directory. A child using
         # plain -c would instead import these files from the caller's directory.
@@ -2675,9 +2678,9 @@ def test_image_worker_ignores_caller_directory_modules():
 
         def from_caller_directory(*args, **kwargs):
             kwargs["cwd"] = directory
-            return original_run(*args, **kwargs)
+            return original_popen(*args, **kwargs)
 
-        with _patched_attr(subprocess, "run", from_caller_directory):
+        with _patched_attr(subprocess, "Popen", from_caller_directory):
             _check_equal(inspect_image(buf.getvalue(), "image.png"), {
                 "width": 2, "height": 3, "mimetype": "image/png",
             })
@@ -2861,7 +2864,7 @@ def test_get_reply_refs_reuses_root_ref():
             }
         raise AssertionError(f"unexpected get_record call: {uri}")
 
-    with _patched_globals(get_record=fake_get_record):
+    with _record_fixture(fake_get_record):
         refs = get_reply_refs(
             "https://pds.example",
             "at://did:plc:parent/app.bsky.feed.post/parent",
@@ -2954,12 +2957,12 @@ def test_every_grandfathered_language_tag_is_accepted():
 
 
 def test_title_text_is_capped():
-    parser = _CardMetadataParser(CARD_META_KEYS)
+    parser = _CardMetadataParser()
     parser.feed("<head><title>   " + "t" * MAX_RAW_TITLE_CHARS + "</b>x" * 5_000 + "</title>")
     _check_equal(parser.title(), "t" * MAX_RAW_TITLE_CHARS)
     # As Python 3.14 may hand it over: in pieces, split at every character
     # reference. Pieces past the cap are dropped, not kept as empty strings.
-    parser = _CardMetadataParser(CARD_META_KEYS)
+    parser = _CardMetadataParser()
     parser.feed("<head><title>")
     for _ in range(MAX_RAW_TITLE_CHARS + 50_000):
         parser.handle_data("&")
@@ -3122,7 +3125,7 @@ def test_oversized_start_tag_ends_the_head():
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        _check_equal(head, before)
+        _check_equal(head, _HtmlHead(before, None))
         _check_equal((card["title"], card["description"]), ("T", "kept"))
         _check(peak < 32 * 2**20, f"{peak / 2**20:.0f} MiB peak for a {len(huge)}-byte tag")
 
@@ -3559,13 +3562,7 @@ def test_terminal_safe_neutralizes_control_characters():
     # Printable non-ASCII must survive so localized messages stay readable.
     _check_equal(_terminal_safe("naïve ünïcode 日本語"), "naïve ünïcode 日本語")
 
-    summary = _api_error_summary(
-        {"error": "Invalid\x1b[31mRequest", "message": "no\r\n\x1b[2Jspoof"}
-    )
-    _check(
-        not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in summary),
-        "XRPC error summary leaked control characters",
-    )
+    _check_equal(_api_error_name({"error": "Invalid\x1b[31mRequest"}), None)
 
     try:
         exit_error("Error: \x1b[2Jspoofed")
@@ -3830,13 +3827,13 @@ def test_real_redirect_bodies_stay_unread():
             return session
 
         def offline_addresses(url):
-            return _parse_url(url), ["8.8.8.8"]
+            return _resolved(_parse_url(url), ["8.8.8.8"])
 
         # The real Requests Session and urllib3 Response run against an adapter
         # that only returns in-memory bodies. No DNS or socket calls are made.
         with _patched_globals(
             _new_session=offline_session,
-            _public_url_addresses=offline_addresses,
+            _resolve_public_url=offline_addresses,
         ):
             if operation == "external":
                 body, final_url, _ = _safe_download("http://example.test/", 2)
@@ -3926,11 +3923,11 @@ def test_exit_for_error_starts_a_line_only_for_its_hint():
     Image.new("RGB", (2, 2)).save(buf, format="PNG")
     hostile = "OSError: a\nPassword: \u202e" + "x" * 12_000
     for reply in ({"results": [{"error": hostile}]}, {"error": hostile}):
-        def worker_replying(*_args, stdout, reply=reply, **_kwargs):
-            stdout.write(json.dumps(reply).encode())
-            return type("Completed", (), {"returncode": 0})()
+        def worker_replying(*_args, **kwargs):
+            kwargs["reply"].write(json.dumps(reply).encode())
+            return 0
 
-        with _patched_attr(subprocess, "run", worker_replying):
+        with _patched_globals(_stream_images_to_worker_process=worker_replying):
             text = str(_raised(ValueError, inspect_image, buf.getvalue(), "x.png"))
         _check("\n" not in text and "\u202e" not in text, text[:200])
         _check("\\x0aPassword" in text and "\\u202e" in text, text[:200])
@@ -4039,7 +4036,7 @@ def test_publish_post_settles_an_uncertain_create():
     def found_ref(rkey: str) -> Dict:
         return {"uri": f"at://did:plc:me/app.bsky.feed.post/{rkey}", "cid": _TEST_CID}
 
-    def lookup(_pds: str, _did: str, rkey: str) -> Optional[Dict]:
+    def lookup(_pds: str, _did: str, rkey: str, _post: Dict) -> Optional[Dict]:
         lookups.append(rkey)
         return found_ref(rkey) if exists[0] else None
 
@@ -4271,29 +4268,21 @@ def test_link_card_resolves_each_host_once():
     _check(_RESOLVED_ADDRESSES.get() is None, "the address cache outlived its card")
 
 
-def test_error_body_text_is_kept_only_for_verbose():
-    def failing(verbose: bool) -> tuple[str, str]:
-        response = _FakeRawResponse(502, b"<html>" + b"x" * 1000 + b"</html>")
-        with _patched_attr(sys, "stderr", io.StringIO()) as stderr:
-            try:
-                _raise_for_xrpc(response, "createRecord", verbose=verbose)
-            except requests.HTTPError as exc:
-                return str(exc), stderr.getvalue()
-        raise AssertionError("a 502 was not raised")
-
-    message, printed = failing(False)
-    _check_equal((message, printed), ("createRecord failed with HTTP 502.", ""))
-    response = _FakeRawResponse(502, b"<html>boom</html>")
-    _check_equal(_error_response_body(response), None)
-    response = _FakeRawResponse(502, b"<html>boom</html>")
-    _check_equal(_error_response_body(response, keep_raw=True), {"raw": "<html>boom</html>"})
-    message, printed = failing(True)
-    _check_equal(message, "createRecord failed with HTTP 502.")
-    _check(json.loads(printed)["raw"].startswith("<html>xxx"), printed[:80])
-    # A message is stripped once and dropped when blank.
-    _check_equal(_api_error_summary({"error": "E", "message": "  why \n"}), " (E: why)")
-    _check_equal(_api_error_summary({"error": "E", "message": " \t "}), " (E)")
-    _check_equal(_api_error_summary({"error": "E", "message": 7}), " (E)")
+def test_authenticated_diagnostics_never_reflect_remote_fields():
+    secret = "synthetic-secret"
+    for method in ("createSession", "deleteSession", "uploadBlob", "createRecord"):
+        for raw in (secret.encode(), json.dumps({"error": secret, "message": secret}).encode(),
+                    json.dumps({"error": "InvalidToken", "message": secret,
+                                "nested": [{"accessJwt": secret}]}).encode()):
+            with _patched_attr(sys, "stderr", io.StringIO()) as stderr:
+                exc = _raised(XrpcError, lambda: _raise_for_xrpc(
+                    _FakeRawResponse(401, raw), method, verbose=True))
+            _check("HTTP 401" in str(exc))
+            _check(secret not in str(exc) + stderr.getvalue() + _exit_message(exc))
+    with _patched_api_session(_FakeJsonResponse(401, {"error": secret, "message": secret})), \
+            _patched_attr(sys, "stderr", io.StringIO()) as stderr:
+        bsky_logout_session("https://pds.example", secret)
+    _check(secret not in stderr.getvalue())
 
 
 def test_url_trim_shortcut_matches_the_full_scan():
@@ -4357,12 +4346,11 @@ def test_session_tokens_are_validated_and_never_echoed():
     _check_equal(sent, [])
     _check("SECRET" not in stderr.getvalue() and "malformed" in stderr.getvalue(), stderr.getvalue())
 
-    # Errors that quote request headers are shown by type only; the server's
-    # explanation and transport errors keep their text.
+    # Suppress transport details that may include credentials.
     for exc, shown in (
         (requests.exceptions.InvalidHeader("bad value 'Bearer SECRET'"), "(InvalidHeader)"),
         (ValueError("Invalid header value b'Bearer SECRET'"), "(ValueError)"),
-        (requests.exceptions.ConnectionError("pds.example refused"), "ConnectionError: pds.example refused"),
+        (requests.exceptions.ConnectionError("pds.example refused"), "(ConnectionError)"),
     ):
         def failing(*_args: Any, exc: BaseException = exc, **_kwargs: Any) -> Any:
             raise exc
@@ -4375,15 +4363,15 @@ def test_session_tokens_are_validated_and_never_echoed():
     with _patched_api_session(_FakeJsonResponse(400, body)), \
             _patched_attr(sys, "stderr", io.StringIO()) as stderr:
         bsky_logout_session("https://pds.example", "r.e.f")
-    _check("InvalidToken: Token has expired" in stderr.getvalue(), stderr.getvalue())
+    _check("InvalidToken" in stderr.getvalue() and "Token has expired" not in stderr.getvalue())
 
 
-def test_api_errors_report_the_server_explanation():
+def test_api_errors_report_only_known_codes():
     body = {"error": "RecordNotFound", "message": "Could not locate record"}
     with _patched_api_session(_FakeJsonResponse(400, body)), _check_raises(
         XrpcError,
         "expected getRecord to report the XRPC error",
-        contains="getRecord failed with HTTP 400 (RecordNotFound: Could not locate record).",
+        contains="getRecord failed with HTTP 400 (RecordNotFound).",
     ):
         get_record("https://public.api.bsky.app", "at://did:plc:abc/app.bsky.feed.post/3k")
 
@@ -4401,19 +4389,26 @@ def test_api_errors_report_the_server_explanation():
 
 def test_existing_post_lookup():
     with _patched_api_session(_FakeJsonResponse(400, {"error": "RecordNotFound"})) as session:
-        _check(_existing_post("https://pds.example", "did:plc:me", "3kabc") is None)
+        _check(_existing_post("https://pds.example", "did:plc:me", "3kabc", {}) is None)
     _check_equal(session.calls[0][2]["params"], {
         "repo": "did:plc:me", "collection": "app.bsky.feed.post", "rkey": "3kabc",
     })
     ref = {"uri": "at://did:plc:me/app.bsky.feed.post/3kabc", "cid": _TEST_CID}
     with _patched_api_session(_FakeJsonResponse(200, dict(ref, value={}))):
-        _check_equal(_existing_post("https://pds.example", "did:plc:me", "3kabc"), ref)
+        _check_equal(_existing_post("https://pds.example", "did:plc:me", "3kabc", {}), ref)
     with _patched_api_session(_FakeJsonResponse(400, {"error": "InvalidRequest"})), _check_raises(
         XrpcError, "expected an unrelated 400 to fail", contains="InvalidRequest"
     ):
-        _existing_post("https://pds.example", "did:plc:me", "3kabc")
+        _existing_post("https://pds.example", "did:plc:me", "3kabc", {})
 
 
+def _offline_blob_dns():
+    return _patched_attr(socket, "getaddrinfo", lambda host, port, **kw: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+    ])
+
+
+@_offline_blob_dns()
 def test_original_image_curl_commands_use_detected_formats():
     import shlex
     images = []
@@ -4422,7 +4417,7 @@ def test_original_image_curl_commands_use_detected_formats():
         buffer = io.BytesIO()
         Image.new("RGB", (16, 16), "blue").save(buffer, format=fmt)
         info = inspect_image(buffer.getvalue(), "misleading.jpg")
-        images.append({"image": {"mimeType": info["mimetype"]}})
+        images.append({"image": {"mimeType": info["mimetype"], "ref": {"$link": _raw_blob_cid(buffer.getvalue())}}})
         urls.append("https://pds.example/xrpc/com.atproto.sync.getBlob?did=did:plc:test&cid=" + fmt)
         post = {"text": "Test", "embed": {"$type": "app.bsky.embed.recordWithMedia", "media": {
             "$type": "app.bsky.embed.images", "images": [images[-1]],
@@ -4438,11 +4433,25 @@ def test_original_image_curl_commands_use_detected_formats():
     commands = _original_image_curl_commands(post, urls)
     for command, url, extension in zip(commands, urls, ("jpg", "png", "webp", "gif")):
         parts = shlex.split(command)
-        _check_equal(parts[:5], ["curl", "--fail", "--location", url, "--output"])
-        _check(re.fullmatch(r"image_[1-9][0-9]{7}\." + extension, parts[5]) is not None)
+        _check_equal(parts[:2], ["curl", "--disable"])
+        _check("--location" not in parts and url in parts)
+        _check_equal(parts[parts.index("--proto") + 1], "=https")
+        _check_equal(parts[parts.index("--resolve") + 1], "pds.example:443:93.184.216.34")
+        _check(re.fullmatch(r"image_[1-9][0-9]{7}\." + extension, parts[-1]) is not None)
+        verifier = parts[parts.index("|") + 1:]
+        with tempfile.TemporaryDirectory() as tmp:
+            def verify(body):
+                return subprocess.run(verifier, cwd=tmp, input=body, capture_output=True).returncode
+            path = Path(tmp) / parts[-1]
+            _check(verify(b"wrong") != 0 and not path.exists())
+            if extension == "gif":
+                _check_equal(verify(buffer.getvalue()), 0)
+                _check(verify(buffer.getvalue()) != 0, "overwrote an existing download")
+                _check_equal(path.read_bytes(), buffer.getvalue())
     _check_equal(_original_image_curl_commands({"text": "No image"}, []), [])
 
 
+@_offline_blob_dns()
 def test_original_image_download_links_after_publication():
     did = "did:plc:me"
     session = {"accessJwt": "access", "did": did, "didDoc": {
@@ -4455,7 +4464,9 @@ def test_original_image_download_links_after_publication():
     ]}
     args = argparse.Namespace(pds_url="https://gateway.example", handle="alice.test",
                               password="secret", verbose=False, image=["a", "b"],
-                              embed_url=None, embed_ref="at://quote")
+                              prepared_images=[_prepared_png()] * 2, embed_url=None,
+                              record_service_url="https://records.example",
+                              embed_ref="at://did:plc:a/app.bsky.feed.post/quote")
     result = {"uri": "at://did:plc:me/app.bsky.feed.post/test", "cid": "post-cid"}
     for embed in (media, {"$type": "app.bsky.embed.recordWithMedia", "media": media}):
         with _patched_globals(
@@ -4485,6 +4496,7 @@ def test_original_image_download_links_after_publication():
         "https://gateway.example/xrpc/"))
 
 
+@_offline_blob_dns()
 def test_original_links_are_published_in_alt_only_when_requested():
     import copy
     session = {"accessJwt": "access", "did": "did:plc:me"}
@@ -4494,7 +4506,7 @@ def test_original_links_are_published_in_alt_only_when_requested():
     ]}
     args = argparse.Namespace(pds_url="https://pds.example", handle="alice.test",
                               password="secret", verbose=False, image=["a", "b"],
-                              embed_url=None, embed_ref=None)
+                              prepared_images=[_prepared_png()] * 2, embed_url=None, embed_ref=None)
     urls = _original_image_urls(args.pds_url, session, {"embed": media})
     for enabled in (False, True):
         args.original_link_in_alt = enabled
@@ -4538,12 +4550,19 @@ def test_original_links_are_published_in_alt_only_when_requested():
         _validate_image_args(args)
 
 
+def _prepared_png(alt=""):
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 3)).save(buf, format="PNG")
+    return buf.getvalue(), {"width": 2, "height": 3, "mimetype": "image/png"}, alt
+
+
 def _test_image_embed(count, mimetype="image/jpeg"):
     return {"$type": "app.bsky.embed.images", "images": [
         {"image": {"mimeType": mimetype}} for _ in range(count)
     ]}
 
 
+@_offline_blob_dns()
 def test_original_links_in_post_have_correct_clickable_facets():
     import copy
     url = "https://pds.example/xrpc/com.atproto.sync.getBlob?did=did:plc:me&cid=" + _raw_blob_cid(b"image")
@@ -4571,7 +4590,7 @@ def test_original_links_in_post_have_correct_clickable_facets():
     session = {"accessJwt": "access", "did": "did:plc:me"}
     args = argparse.Namespace(pds_url="https://pds.example", handle="alice.test",
                               password="secret", verbose=False, image=["a"],
-                              embed_url=None, embed_ref=None, original_link_in_post=True)
+                              prepared_images=[_prepared_png()], embed_url=None, embed_ref=None, original_link_in_post=True)
     for text, succeeds in (("Test", True), ("x" * 300, False)):
         published = []
         media = {"$type": "app.bsky.embed.images", "images": [
@@ -4923,6 +4942,32 @@ def test_run_concurrently_overlaps_and_reports_in_task_order():
         _run_concurrently([lambda: None, lambda: (_ for _ in ()).throw(KeyboardInterrupt())])
 
 
+def test_partial_thread_start_failure_cancels_before_work():
+    original = threading.Thread.start
+    for pooled in (False, True):
+        started, ran = [], []
+        stop = threading.Event() if pooled else None
+        token = _ASSEMBLY_STOP.set(stop)
+
+        def start(thread):
+            if started:
+                raise RuntimeError("simulated thread limit")
+            original(thread)
+            started.append(thread)
+
+        try:
+            with _patched_attr(threading.Thread, "start", start), \
+                    _check_raises(RuntimeError, "lost startup error", contains="simulated thread limit"):
+                _run_concurrently([lambda: ran.append(1)] * 3, max_workers=2 if pooled else None)
+            _check_equal(len(started), 1)
+            _check(not started[0].is_alive(), "partially started worker leaked")
+            _check_equal(ran, [])
+            if stop is not None:
+                _check(stop.is_set(), "assembly was not cancelled")
+        finally:
+            _ASSEMBLY_STOP.reset(token)
+
+
 def test_run_concurrently_wait_is_interruptible():
     """Ctrl-C while stages run returns at once and leaves them to finish."""
     started = threading.Event()
@@ -5049,7 +5094,7 @@ def test_post_assembly_stages_overlap():
         handle="alice.test", password="secret", verbose=False, text="hi @bob.test",
         lang=None, reply_to="at://did:plc:a/app.bsky.feed.post/1",
         embed_ref="at://did:plc:a/app.bsky.feed.post/2", embed_url=None,
-        image=["a.png"], prepared_images=[],
+        image=["a.png"], prepared_images=[_prepared_png()],
     )
     published: List[Dict] = []
     with _patched_globals(
@@ -5253,7 +5298,7 @@ def test_head_prefix_parses_tiny_chunks_in_linear_time():
     # The same through the real download path, the page ending mid-batch.
     page = b"<head><script>" + b"s" * 5000 + b"</script><title>T</title></head><body><title>B</title>"
     response = _ChunkedHtmlResponse([page[i:i + 20] for i in range(0, len(page), 20)])
-    _check_equal(_read_response_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True),
+    _check_equal(_read_response_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True).data,
                  page[:page.index(b"</head>")])
 
 
@@ -5361,29 +5406,29 @@ def test_each_start_tag_is_scanned_once():
         if EXACT_START_TAG_SCAN:
             meta, title = _card_metadata(head)
             _check_equal((meta["og:title"], title), ("A", "T"))
-            _check_equal(len(scanned), 4)  # <head>, <meta>, <title>, <meta>
-            _check_equal(len(set(scanned)), 4)
+            _check_equal(len(scanned), 3)  # <head> skips the general scanner
+            _check_equal(len(set(scanned)), 3)
         # An incomplete tag is answered once too, as html.parser would.
         scanned.clear()
-        parser = _CardMetadataParser(CARD_META_KEYS)
+        parser = _CardMetadataParser()
         parser.feed("<head><meta property=og:title content='A")
-        _check_equal(len(scanned), 2 if EXACT_START_TAG_SCAN else 0)
+        _check_equal(len(scanned), 1 if EXACT_START_TAG_SCAN else 0)
         parser.feed("'>")
         _check_equal(parser.by_property, {"og:title": "A"})
 
 
 def test_parsers_build_only_what_they_use():
-    parser = _CardMetadataParser(CARD_META_KEYS)
+    parser = _CardMetadataParser()
     parser.feed("<meta name=x>")
     # The window parser exists only for an html.parser this script does not know.
     _check((parser._window_parser is None) == EXACT_START_TAG_SCAN, "window parser built eagerly")
     with _patched_globals(EXACT_START_TAG_SCAN=False):
-        parser = _CardMetadataParser(CARD_META_KEYS)
+        parser = _CardMetadataParser()
         parser.feed("<meta property=og:title content=A>")
         _check(parser._window_parser is not None, "the fallback never built its window parser")
         _check_equal(parser.by_property, {"og:title": "A"})
     # Only the head-boundary parser tracks byte offsets.
-    for cls in (_HeadBoundaryParser, _CardMetadataParser, _MetaCharsetParser):
+    for cls in (_HeadBoundaryParser, _CardMetadataParser):
         _check(cls.updatepos is HTMLParser.updatepos, f"{cls.__name__} tracks offsets")
     _check(_HeadOffsetParser.updatepos is not HTMLParser.updatepos)
 
@@ -5408,13 +5453,13 @@ def test_plain_posts_start_no_threads():
         _publish_post=lambda _pds, _token, _did, post, **_k: published.append(post) or {"uri": "u"},
         get_reply_refs=lambda *_a: {"root": "r", "parent": "p"},
         get_embed_ref=lambda *_a: {"$type": "app.bsky.embed.record"},
-        fetch_embed_url_card=lambda *_a: {"$type": "app.bsky.embed.external"},
+        fetch_embed_url_card=lambda *_a, **_k: {"$type": "app.bsky.embed.external"},
         _did_addressed_uri=lambda _pds, uri: uri,
     )
-    for extra, threads in (({}, 0), ({"text": ""}, 0), ({"reply_to": "at://r"}, 2),
-                           ({"text": "", "reply_to": "at://r"}, 0),
-                           ({"embed_ref": "at://q"}, 2),
-                           ({"embed_ref": "at://q", "embed_url": "https://e"}, 4),
+    for extra, threads in (({}, 0), ({"text": ""}, 0), ({"reply_to": "at://did:plc:a/app.bsky.feed.post/r"}, 2),
+                           ({"text": "", "reply_to": "at://did:plc:a/app.bsky.feed.post/r"}, 0),
+                           ({"embed_ref": "at://did:plc:a/app.bsky.feed.post/q"}, 2),
+                           ({"embed_ref": "at://did:plc:a/app.bsky.feed.post/q", "embed_url": "https://e"}, 4),
                            ({"text": "", "embed_url": "https://e"}, 2)):
         started.clear()
         published.clear()
@@ -5515,7 +5560,7 @@ def test_html_head_only_reads_stop_at_the_head():
     chunks = [head + b"<body>"] + [filler] * 200  # about 13 MB declared
     declared = sum(map(len, chunks))
     response = _ChunkedHtmlResponse(chunks, declared)
-    _check_equal(_read_response_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True),
+    _check_equal(_read_response_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True).data,
                  head[:-len(b"</head>")])
     _check_equal(response.pulled, 1)
     # A plain read still refuses the declared size before reading anything.
@@ -5525,13 +5570,13 @@ def test_html_head_only_reads_stop_at_the_head():
     _check_equal(response.pulled, 0)
     # No boundary: stop once the window is full, never reading the rest.
     response = _ChunkedHtmlResponse([filler] * 200, declared)
-    _check_equal(len(_read_response_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True)),
+    _check_equal(len(_read_response_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True).data),
                  MAX_EMBED_HEAD_BYTES)
     _check_equal(response.pulled, -(-MAX_EMBED_HEAD_BYTES // len(filler)))
     # The cap is the caller's max_bytes, not a fixed constant.
     for cap in (100, len(filler) + 7):
         response = _ChunkedHtmlResponse([filler] * 200, declared)
-        _check_equal(len(_read_response_body(response, cap, html_head_only=True)), cap)
+        _check_equal(len(_read_response_body(response, cap, html_head_only=True).data), cap)
         _check_equal(response.pulled, -(-cap // len(filler)))
 
     # End to end: a page far above any whole-page cap still gets its card,
@@ -5681,7 +5726,7 @@ def test_reply_and_quote_targets_are_pinned_to_a_did():
     # Nor may a parent's own reply.root (anyone's content) smuggle one in,
     # with or without a cid, before anything is looked up.
     looked_up: List[str] = []
-    with _patched_globals(get_record=lambda _service, uri: looked_up.append(uri)):
+    with _patched_globals(_fetch_record_uncached=lambda _service, uri: looked_up.append(uri)):
         for root in ({"uri": "at://evil.example/app.bsky.feed.post/3k", "cid": _TEST_CID},
                      {"uri": "https://bsky.app/profile/evil.example/post/3k"},
                      {"uri": "https://bsky.app/profile/did:plc:x/post/3k"}):
@@ -5765,10 +5810,10 @@ def test_upload_timeout_scales_with_size():
 
 def test_prepare_images_uses_one_worker_per_batch():
     runs = []
-    original_run = subprocess.run
+    original_run = _stream_images_to_worker_process
 
     def recording_run(*args, **kwargs):
-        runs.append(kwargs["timeout"])
+        runs.append(kwargs["budget"])
         return original_run(*args, **kwargs)
 
     with tempfile.TemporaryDirectory() as directory:
@@ -5777,7 +5822,7 @@ def test_prepare_images_uses_one_worker_per_batch():
             path = Path(directory) / f"image{index}.png"
             Image.new("RGB", size).save(path, format="PNG")
             paths.append(str(path))
-        with _patched_attr(subprocess, "run", recording_run):
+        with _patched_globals(_stream_images_to_worker_process=recording_run):
             prepared = prepare_images(paths, ["first", "second"])
         _check_equal(len(runs), 1)
         _check_equal(runs[0], MAX_IMAGE_WORKER_STARTUP_SECONDS + 2 * MAX_IMAGE_DECODE_SECONDS)
@@ -5832,7 +5877,7 @@ def test_main_refuses_explicit_empty_flag_values():
         with _patched_attr(os, "environ", environment), _patched_attr(
             sys, "argv", ["create_bsky_post.py", *argv]
         ), _patched_attr(sys, "stderr", io.StringIO()), _patched_globals(
-            create_post=forbidden_post
+            _post_validated=forbidden_post
         ):
             try:
                 main()
@@ -5879,7 +5924,7 @@ def test_main_refuses_explicit_empty_flag_values():
         with _patched_attr(os, "environ", environment), _patched_attr(
             sys, "argv", ["create_bsky_post.py", "Hi", *argv]
         ), _patched_attr(sys, "stderr", io.StringIO()) as stderr, _patched_globals(
-            create_post=lambda args: seen.update(handle=args.handle, password=args.password)
+            _post_validated=lambda args: seen.update(handle=args.handle, password=args.password)
         ):
             main()
         return seen, stderr.getvalue()
@@ -5916,7 +5961,7 @@ def test_pinned_adapter_failure_closes_the_session():
         sessions.clear()
         with _patched_globals(
             _new_session=FakeSession,
-            _public_url_addresses=lambda url: (urlparse(url), ["93.184.216.34"]),
+            _resolve_public_url=lambda url: _resolved(urlparse(url), ["93.184.216.34"]),
             _PinnedHTTPSAdapter=failing_adapter,
         ), _check_raises(type(failure), f"expected {failure!r} to propagate"):
             with _open_pinned_response("https://example.com/", 5):
@@ -5945,14 +5990,15 @@ def test_create_post_record_requires_a_matching_record_reference():
             )
 
     # Only the validated reference is kept (and later printed): the rest of
-    # the body, however deep, is dropped.
+    # the body is dropped within the structure limit and rejected beyond it.
     nested: Any = 0
     for _ in range(900):
         nested = [nested]
-    for extra in ({"validationStatus": "valid"}, {"commit": nested}):
+    for extra in ({"validationStatus": "valid"}, {"commit": {"rev": "ok"}}):
         _check_equal(create(_FakeJsonResponse(200, dict(_created_ref(), **extra))),
                      _created_ref())
     unusable = [
+        _FakeJsonResponse(200, dict(_created_ref(), commit=nested)),
         _FakeRawResponse(200, b"<html>maintenance</html>"),
         _FakeRawResponse(200, b"x" * 64, {"Content-Encoding": "br"}),
         _FakeRawResponse(200, b"[" * 50_000 + b"]" * 50_000),
@@ -5972,7 +6018,7 @@ def test_existing_post_rejects_a_different_record():
         with _patched_api_session(_FakeJsonResponse(200, dict(ref, value={}))), _check_raises(
             ValueError, "expected a mismatched lookup to fail", contains="different record"
         ):
-            _existing_post("https://pds.example", "did:plc:me", "3kabc")
+            _existing_post("https://pds.example", "did:plc:me", "3kabc", {})
 
 
 def test_publish_post_settles_an_unusable_create_response():
@@ -5981,7 +6027,7 @@ def test_publish_post_settles_an_unusable_create_response():
     def unusable(*_args, **_kwargs):
         raise UnusableCreateResponse("createRecord returned a non-JSON response")
 
-    def found(_pds, _did, rkey):
+    def found(_pds, _did, rkey, _post):
         lookups.append(rkey)
         return _created_ref(rkey)
 
@@ -6016,9 +6062,9 @@ def test_deeply_nested_json_is_a_controlled_failure():
         get_record("https://public.api.bsky.app", "at://did:plc:abc/app.bsky.feed.post/3k")
 
 
-def test_api_error_summary_bounds_the_error_name():
-    summary = _api_error_summary({"error": "E" * 1_000_000, "message": "m"})
-    _check(len(summary) < MAX_ERROR_NAME_CHARS + MAX_ERROR_DETAIL_CHARS + 10, str(len(summary)))
+def test_api_error_name_is_allowlisted():
+    _check_equal(_api_error_name({"error": "E" * 1_000_000}), None)
+    _check_equal(_api_error_name({"error": "invalidrequest"}), "InvalidRequest")
 
 
 def _wait_until(condition: Callable[[], bool], what: str) -> None:
@@ -6089,7 +6135,7 @@ def test_broken_error_body_keeps_the_http_status():
         _check(session.closed and session.response.closed, "error response left open")
         # A 404 from getRecord still means "not found".
         with _patched_api_session(_BrokenBodyResponse(404, error)):
-            _check(_existing_post("https://pds.example", "did:plc:me", "3kabc") is None)
+            _check(_existing_post("https://pds.example", "did:plc:me", "3kabc", {}) is None)
 
 
 def test_timed_out_error_body_keeps_status_and_defers_close():
@@ -6271,7 +6317,7 @@ def test_interrupted_pinned_response_is_left_to_its_worker():
 
         session = PinnedSession(response)
         with _patched_globals(
-            _public_url_addresses=lambda url: (urlparse(url), ["8.8.8.8"]),
+            _resolve_public_url=lambda url: _resolved(urlparse(url), ["8.8.8.8"]),
             _new_session=lambda: session,
         ), _sigint_main_thread_when(started), _check_raises(
             KeyboardInterrupt, f"expected an interrupt ({phase})"
@@ -6333,7 +6379,7 @@ def test_expired_deadline_closes_the_unused_session():
 
     session = PinnedSession(None)
     with _patched_globals(
-        _public_url_addresses=lambda url: (urlparse(url), ["8.8.8.8"]),
+        _resolve_public_url=lambda url: _resolved(urlparse(url), ["8.8.8.8"]),
         _new_session=lambda: session,
     ), _expired_outer_deadline(), _check_raises(
         DeadlineExceeded, "expected an expired download deadline"
@@ -6408,7 +6454,7 @@ def test_reply_root_is_checked_before_use():
                 return root_record
             raise AssertionError(f"unexpected get_record call: {uri}")
 
-        with _patched_globals(get_record=fake_get_record):
+        with _record_fixture(fake_get_record):
             return get_reply_refs("https://pds.example", parent_uri)
 
     like_uri = "at://did:plc:root/app.bsky.feed.like/root"
@@ -6449,11 +6495,11 @@ def test_record_cid_refuses_nonzero_trailing_bits():
 def test_image_worker_reply_must_be_an_object():
     replies = iter([b"[]", b'"x"', b"null"])
 
-    def worker_replying(*_args, stdout, **_kwargs):
-        stdout.write(next(replies))
-        return type("Completed", (), {"returncode": 0})()
+    def worker_replying(*_args, **kwargs):
+        kwargs["reply"].write(next(replies))
+        return 0
 
-    with _patched_attr(subprocess, "run", worker_replying):
+    with _patched_globals(_stream_images_to_worker_process=worker_replying):
         for _ in range(3):
             with _check_raises(ValueError, "a non-object reply was accepted",
                                contains="Image decoder returned an unexpected JSON shape"):
@@ -6463,13 +6509,13 @@ def test_image_worker_reply_must_be_an_object():
 def test_image_worker_import_paths_leave_out_the_working_directory():
     commands = []
 
-    def recording_run(command, **_kwargs):
+    def recording_run(command, _images, **_kwargs):
         commands.append(command)
-        return type("Completed", (), {"returncode": 1})()
+        return 1
 
     elsewhere = str(Path(tempfile.gettempdir()).resolve())
     with _patched_attr(sys, "path", ["", os.getcwd(), ".", elsewhere]), \
-            _patched_attr(subprocess, "run", recording_run), \
+            _patched_globals(_stream_images_to_worker_process=recording_run), \
             _check_raises(ValueError, "expected the failed worker to be reported"):
         _inspect_images_in_worker([b"x"])
     _check_equal(json.loads(commands[0][-1]), [elsewhere])
@@ -6545,7 +6591,7 @@ def test_failed_attempt_past_the_deadline_is_a_timeout():
             clock["skew"] = 1000.0
 
     with _patched_globals(
-        _public_url_addresses=lambda url: (urlparse(url), ["8.8.8.8"]),
+        _resolve_public_url=lambda url: _resolved(urlparse(url), ["8.8.8.8"]),
         _NoRedirectSession=FailingSession,
     ), _patched_attr(time, "monotonic", lambda: real_monotonic() + clock["skew"]), \
             _check_raises(DeadlineExceeded, "expected a deadline error",
@@ -6649,7 +6695,7 @@ def test_download_deadline_runner_thread_start_failure_does_not_leak():
             pass
 
     class TrackingAdapter:
-        def __init__(self, _hostname: str) -> None:
+        def __init__(self, _hostname: str, *, _prevalidated: bool) -> None:
             pass
 
         def release(self) -> None:
@@ -6657,7 +6703,7 @@ def test_download_deadline_runner_thread_start_failure_does_not_leak():
 
     with _patched_attr(threading.Thread, "start", boom_start), \
             _patched_globals(
-                _public_url_addresses=lambda url: (urlparse(url), ["93.184.216.34"]),
+                _resolve_public_url=lambda url: _resolved(urlparse(url), ["93.184.216.34"]),
                 _NoRedirectSession=TrackingPinnedSession,
                 _PinnedHTTPSAdapter=TrackingAdapter,
             ), \
@@ -6796,7 +6842,7 @@ def test_whitespace_service_env_and_blank_text_with_embed():
     with _patched_attr(os, "environ", environment), _patched_attr(
         sys, "argv", ["create_bsky_post.py", "   ", "--embed-url", "https://example.com/"]
     ), _patched_globals(
-        create_post=lambda args: seen.update(
+        _post_validated=lambda args: seen.update(
             pds=args.pds_url, record_service=args.record_service_url, text=args.text
         )
     ):
@@ -7002,7 +7048,7 @@ def test_webp_anmf_and_png_ihdr_actl_preflight_skip_worker():
     with _patched_globals(_inspect_images_in_worker=recording_worker):
         info = inspect_image(buf.getvalue(), "ok.png")
     _check_equal(info, {"width": 4, "height": 5, "mimetype": "image/png"})
-    _check_equal(seen_kwargs, [{"preflighted_formats": ["PNG"]}])
+    _check_equal(seen_kwargs, [{"preflighted_formats": ["PNG"], "remote": False}])
 
 
 def test_api_session_pool_evicts_expired_sessions_beneath_fresh_ones():
@@ -7063,11 +7109,11 @@ def test_image_worker_sets_rlimit_nofile_and_isolated_cwd():
     seen_cwds: List[Any] = []
     caller_cwd = str(Path.cwd().resolve())
 
-    def recording_run(_cmd: Any, **kwargs: Any) -> Any:
-        seen_cwds.append(kwargs.get("cwd"))
-        return type("Completed", (), {"returncode": 1})()
+    def recording_run(_cmd: Any, _images, **kwargs: Any) -> Any:
+        seen_cwds.append(kwargs.get("worker_dir"))
+        return 1
 
-    with _patched_attr(subprocess, "run", recording_run), \
+    with _patched_globals(_stream_images_to_worker_process=recording_run), \
             _check_raises(ValueError, "expected failed worker"):
         _inspect_images_in_worker([b"x"])
     _check(seen_cwds and seen_cwds[0] is not None, repr(seen_cwds))
@@ -7124,28 +7170,16 @@ def test_pooled_worker_interrupt_before_submit_and_timeout_subject():
             _read_response_body(SlowChunkResp(), 1024)
 
 
-def test_verbose_error_body_bounds_amplification():
-    import tracemalloc
-
-    # Large raw non-JSON body is truncated before UTF-8 decoding in _error_response_body.
-    huge_raw = _FakeRawResponse(502, b"\x00" * 2_000_000)
-    parsed = _error_response_body(huge_raw, keep_raw=True)
-    _check(isinstance(parsed, dict) and len(parsed["raw"]) <= MAX_VERBOSE_ERROR_BODY_CHARS + 1,
-           repr(len(parsed["raw"]) if isinstance(parsed, dict) else parsed))
-
-    # Streaming JSON serialization keeps peak memory bounded on an 8 MB control-byte payload.
-    big_list = ["\x00" * 1000] * 2000  # would expand to ~12 MB via json.dumps
-    tracemalloc.start()
-    try:
-        with _patched_attr(sys, "stderr", io.StringIO()) as stderr:
-            _print_verbose_error_body(big_list)
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    printed = stderr.getvalue()
-    _check(printed.endswith("… (truncated)\n"), printed[-40:])
-    _check(len(printed) <= MAX_VERBOSE_ERROR_BODY_CHARS + 64, str(len(printed)))
-    _check(peak < 2 * 1024 * 1024, f"verbose error body peaked at {peak:,} bytes")
+def test_json_limits_before_materialisation():
+    for method, limit in API_RESPONSE_LIMITS.items():
+        with _check_raises(ValueError, "excess body for " + method):
+            _json_object(_FakeRawResponse(200, b"{}" + b" " * limit), method)
+    with _patched_attr(json, "loads", lambda *_: (_ for _ in ()).throw(AssertionError("parsed"))):
+        for raw in (b"[" * 65 + b"]" * 65, b"[" + b"{}," * 9000 + b"0]"):
+            with _check_raises(ValueError, "excess structure"):
+                _decode_json(raw, "test")
+    example = {"text": ('\\",[]{}' * 10000)}
+    _check_equal(_decode_json(json.dumps(example).encode(), "test"), example)
 
 
 def test_invalid_header_redaction_and_access_token_checks():
@@ -7174,7 +7208,7 @@ def test_invalid_header_redaction_and_access_token_checks():
         env.pop(k, None)
     with _patched_attr(os, "environ", env), \
             _patched_attr(sys, "argv", ["create_bsky_post.py", "hello"]), \
-            _patched_globals(create_post=raising_invalid_header):
+            _patched_globals(_post_validated=raising_invalid_header):
         try:
             main()
         except SystemExit as exc:
@@ -7200,21 +7234,27 @@ def test_html_parser_aborts_promptly_on_expired_deadline():
         _check(time.monotonic() - started < 0.2, "_card_metadata did not abort promptly")
 
 
-def test_warn_if_old_pillow_warns_once():
-    _check(_pillow_version_is_current("13.0.0"))
-    _check(_pillow_version_is_current("14.2.1"))
-    _check(not _pillow_version_is_current("12.9.9"))
-    _check(not _pillow_version_is_current("11.1.0"))
-    _check(not _pillow_version_is_current(None))
-
-    with _patched_globals(
-        _WARNED_OLD_PILLOW=False,
-        _installed_pillow_version=lambda: "11.1.0",
-    ), _patched_attr(sys, "stderr", io.StringIO()) as stderr:
-        _warn_if_old_pillow()
-        _warn_if_old_pillow()  # warns only once
-    output = stderr.getvalue()
-    _check_equal(output.count("installed Pillow 11.1.0 is older than 13.0.0"), 1)
+def test_remote_worker_verifies_loaded_pillow():
+    import PIL
+    data = io.BytesIO()
+    Image.new("RGB", (3, 2)).save(data, format="PNG")
+    raw = data.getvalue()
+    if PIL.__version__ == REMOTE_PILLOW_VERSION:
+        _check_equal(inspect_image(raw, "remote", remote=True)["width"], 3)
+    else:
+        with _check_raises(ValueError, "unsupported Pillow", contains="Remote thumbnails require"):
+            inspect_image(raw, "remote", remote=True)
+    # Exercise unverified and pre-release imports in the child itself.
+    for version in (None, "13.0.0rc1", "12.0.0"):
+        program = _image_worker_program().replace(
+            "sys.path[:] = json.loads(sys.argv[4])",
+            f"sys.path[:] = json.loads(sys.argv[4])\nimport PIL\nPIL.__version__ = {version!r}",
+        )
+        _check(program != _image_worker_program())
+        with _patched_globals(_image_worker_program=lambda *_: program), _check_raises(
+            ValueError, "unexpected worker version", contains="Remote thumbnails require"
+        ):
+            inspect_image(raw, "remote", remote=True)
 
 
 def test_normalize_service_url_rejects_scoped_ipv6_zone_ids():
@@ -7237,7 +7277,7 @@ def test_meta_charset_skips_unusable_labels_and_matches_quotes():
         hb = hp.result()
         _check_equal(hp.meta_charset, "windows-1250")
         card, _ = _parse_embed_metadata(
-            "https://example.com/", hb, "text/html", meta_charset=hp.meta_charset
+            "https://example.com/", _HtmlHead(hb, hp.meta_charset), "text/html"
         )
         _check_equal(card["title"], title)
 
@@ -7305,7 +7345,7 @@ def test_surrogate_utf8_rejected_before_network_and_without_echoing_secrets():
             with _patched_attr(os, "environ", env), \
                     _patched_attr(sys, "argv", ["create_bsky_post.py", *argv]), \
                     _patched_attr(sys, "stderr", io.StringIO()), \
-                    _patched_globals(prepare_images=forbidden_step, bsky_login_session=forbidden_step):
+                    _patched_globals(_prepare_validated_images=forbidden_step, bsky_login_session=forbidden_step):
                 try:
                     main()
                 except SystemExit as exc:
@@ -7347,7 +7387,7 @@ def test_pinned_response_host_header_omits_default_port_and_root_dot():
     ):
         seen.clear()
         with _patched_globals(
-            _public_url_addresses=lambda u, a=addresses: (_parse_url(u), list(a)),
+            _resolve_public_url=lambda u, a=addresses: _resolved(_parse_url(u), list(a)),
             _new_session=FakeSession,
         ):
             with _open_pinned_response(url, timeout=5):
@@ -7404,7 +7444,7 @@ def test_deadline_runner_propagates_and_isolates_contextvars():
 
 
 def test_card_title_ignores_leading_whitespace_chunks():
-    parser = _CardMetadataParser(CARD_META_KEYS)
+    parser = _CardMetadataParser()
     parser.feed("<head><title>")
     for _ in range(1000):
         parser.handle_data("   \t\n")
@@ -7542,21 +7582,25 @@ def test_worker_streaming_handles_batches_early_errors_and_releases_prepared_ima
     with _check_raises(ValueError, "corrupt first streamed image was accepted", contains="bad.jpg"):
         inspect_images([(corrupt_jpeg, "bad.jpg"), (large_png, "big.png")])
 
-    # CLI main() releases args.prepared_images once upload_images captures it,
-    # whereas direct programmatic create_post(args) keeps caller-owned args intact.
+    # A CLI-owned batch must be collectible by the time publication starts.
+    import weakref
+
+    class Batch(list):
+        pass
+
     with tempfile.TemporaryDirectory() as tmpdir:
         img_path = Path(tmpdir) / "tiny.png"
         img_path.write_bytes(batch[0])
-        seen_args: List[argparse.Namespace] = []
-        state_at_publish: List[Any] = []
-        real_create_post = create_post
+        batches = []
+        state_at_publish = []
 
-        def spy_create_post(ns: argparse.Namespace) -> None:
-            seen_args.append(ns)
-            real_create_post(ns)
+        def prepare(*args):
+            prepared = Batch(_prepare_validated_images(*args))
+            batches.append(weakref.ref(prepared))
+            return prepared
 
         with _patched_globals(
-            create_post=spy_create_post,
+            _prepare_validated_images=prepare,
             bsky_login_session=lambda *_a: {"accessJwt": "tok", "refreshJwt": "ref", "did": "did:plc:me"},
             bsky_logout_session=lambda *_a: None,
             upload_images=lambda _pds, _tok, prepared: {
@@ -7565,7 +7609,7 @@ def test_worker_streaming_handles_batches_early_errors_and_releases_prepared_ima
                 "count": len(prepared),
             },
             _publish_post=lambda _pds, _tok, _did, _post, verbose: (
-                state_at_publish.append(seen_args[-1].prepared_images) or {}
+                state_at_publish.append(batches[0]()) or {}
             ),
         ), _patched_attr(
             sys, "argv", ["create_bsky_post.py", "--handle", "me.test", "--image", str(img_path), "hi"]
@@ -7573,7 +7617,87 @@ def test_worker_streaming_handles_batches_early_errors_and_releases_prepared_ima
             os, "environ", {**os.environ, "ATP_AUTH_PASSWORD": "secret"}
         ), _patched_attr(sys, "stdout", io.StringIO()), _patched_attr(sys, "stderr", io.StringIO()):
             main()
+        _check_equal(len(batches), 1)
         _check_equal(state_at_publish, [None])
+
+
+def test_raw_text_mode_entered_once_per_tag():
+    class CountingParser(_CardMetadataParser):
+        def set_cdata_mode(self, tag, *args, **kwargs):
+            transitions.append(tag)
+            super().set_cdata_mode(tag, *args, **kwargs)
+
+    for fast in (_FAST_SKIP_START_TAG, re.compile(r"(?!)")):
+        with _patched_globals(_FAST_SKIP_START_TAG=fast):
+            transitions = []
+            parser = CountingParser()
+            for tag in ("script", "style"):
+                parser.feed(f"<{tag}><meta property=og:title content=hidden></{tag}>")
+            parser.feed("<script/><meta property=og:title content=visible>")
+            parser.close()
+            _check_equal(transitions, ["script", "style"])
+            _check_equal(parser.by_property, {"og:title": "visible"})
+
+
+def test_invalid_prepared_images_rejected_before_login():
+    args = argparse.Namespace(
+        pds_url="https://pds.example", handle="alice.test", password="secret",
+        image=["one.png"], text="Hi", embed_url=None, embed_ref=None, verbose=False,
+    )
+    data, info, alt = good = _prepared_png()
+    def forbidden(*args):
+        raise AssertionError("invalid batch reached file I/O or login")
+
+    with _patched_globals(bsky_login_session=forbidden, _read_image_file=forbidden):
+        for batch in (
+            [], [good] * 5, [None], [(data, info)], [(b"", info, alt)],
+            [(b"x" * (MAX_IMAGE_SIZE_BYTES + 1), info, alt)], [(b"not png", info, alt)],
+            [(data, None, alt)], [(data, dict(info, width=True), alt)],
+            [(data, dict(info, width=MAX_IMAGE_DIMENSION + 1), alt)],
+            [(data, dict(info, width=1), alt)], [(data, dict(info, mimetype="image/jpeg"), alt)],
+            [(data, info, None)], [(data, info, "\udc80")], [(data, info, "x" * (MAX_ALT_TEXT_CHARS + 1))],
+        ):
+            args.prepared_images = batch
+            with _check_raises(ValueError, "accepted invalid prepared images"):
+                create_post(args)
+        args.original_link_in_alt = True
+        args.prepared_images = [(data, info, "x" * MAX_ALT_TEXT_CHARS)]
+        with _check_raises(ValueError, "no room reserved for original link", contains="original-image"):
+            create_post(args)
+        args.prepared_images = [good]
+        args.alt_text = ["different"]
+        with _check_raises(ValueError, "conflicting descriptions accepted", contains="--alt-text"):
+            create_post(args)
+
+
+def test_post_inputs_validated_once_and_supplied_batch_retained():
+    prepared = [_prepared_png("alt")]
+    args = argparse.Namespace(
+        pds_url="https://pds.example", handle="alice.test", password="secret",
+        image=["unused.png"], alt_text=["alt"], prepared_images=prepared,
+        text="Hi", lang=["en"], embed_url=None, embed_ref=None, verbose=False,
+    )
+    env = {"ATP_AUTH_HANDLE": args.handle, "ATP_AUTH_PASSWORD": args.password}
+    for cli in (False, True):
+        with _patched_attr(os, "environ", env), _patched_attr(sys, "stdout", io.StringIO()), \
+                _patched_attr(sys, "stderr", io.StringIO()), \
+                _patched_attr(sys, "argv", ["post", "Hi", "--lang", "en"]), \
+                patch.object(bsky, "_validate_text_length", wraps=_validate_text_length) as text, \
+                patch.object(bsky, "_validate_language_args", wraps=_validate_language_args) as langs, \
+                patch.object(bsky, "_require_valid_utf8", wraps=_require_valid_utf8) as utf8, \
+                _patched_globals(
+                    bsky_login_session=lambda *_: dict(accessJwt="token", did="did:plc:a"),
+                    upload_images=lambda _pds, _token, batch: _check_equal(batch, prepared),
+                    _publish_post=lambda *a, **kw: {},
+                ):
+            if cli:
+                main()
+            else:
+                create_post(args)
+                _check(args.prepared_images is prepared)
+            _check_equal((text.call_count, langs.call_count), (1, 1))
+            for credential in (args.handle, args.password):
+                _check_equal(sum(call.args[0] == credential for call in utf8.call_args_list), 1)
 
 
 def test_simple_start_tag_fast_path_covers_unquoted_urls_and_matches_stdlib():
@@ -7607,11 +7731,11 @@ def test_simple_start_tag_fast_path_covers_unquoted_urls_and_matches_stdlib():
             )
 
 
-def test_worker_import_paths_cache_and_zero_dict_meta_scanning():
+def test_worker_import_paths_and_zero_dict_meta_scanning():
     first = _worker_import_paths()
     second = _worker_import_paths()
     _check_equal(first, second)
-    _check(first is not second, "cached import paths must return a defensive copy")
+    _check(first is not second, "import path lists must be independent")
     first.append("/mutated-by-caller")
     _check_equal(_worker_import_paths(), second)
 
@@ -7879,11 +8003,6 @@ def test_second_pass_correctness_fixes():
             _append_original_links_to_post(bad_unicode_post, [long_url_1, long_url_2])
     with _check_raises(ValueError, "accepted >300-grapheme accented caption", contains="300-character"):
         _append_original_links_to_post({"text": "Café " + "a" * 120, "embed": _test_image_embed(1)}, [long_url_1])
-    _check_equal(_min_grapheme_count("\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466"), 1)
-    _check_equal(_min_grapheme_count("\U0001f1fa\U0001f1f8"), 1)
-    _check_equal(_min_grapheme_count(" \U0001f3fb"), 1)
-    _check_equal(_min_grapheme_count("\u0600123"), 3)
-
     # C3: Non-ASCII Po sentence punctuation (ellipsis, CJK/fullwidth/Arabic/Devanagari)
     # is stripped from the end of prose links while internal Po stays intact.
     for text, expected in (
@@ -7949,7 +8068,7 @@ def test_second_pass_correctness_fixes():
         ), _patched_attr(sys, "stdout", io.StringIO()), _patched_attr(sys, "stderr", io.StringIO()):
             create_post(prog_ns)
         _check_equal(uploaded_counts, [1])
-        _check_equal(prog_ns.prepared_images, None)
+        _check_equal(getattr(prog_ns, "prepared_images", None), None)
 
     # C5: _ApiSessionPool._coalesce_lookup propagates deterministic leader
     # errors without duplicate follower network calls, and loops on early wait returns.
@@ -8014,11 +8133,11 @@ def test_second_pass_performance_optimizations():
     # P2: _parse_embed_metadata stops scanning once og:title/og:description/og:image
     # property= values are all locked in, but never stops early on name= alone.
     scanned_tags: List[int] = []
-    real_scan = _start_tag_match_end
+    real_scan = _CardMetadataParser.parse_starttag
 
-    def counting_scan(rawdata: str, i: int, limit: Optional[int] = None) -> int:
+    def counting_scan(parser, i: int) -> int:
         scanned_tags.append(i)
-        return real_scan(rawdata, i, limit)
+        return real_scan(parser, i)
 
     og_complete_head = (
         b"<head>"
@@ -8028,13 +8147,12 @@ def test_second_pass_performance_optimizations():
         + b'<link rel="preload" href="https://example.com/x.js">' * 200
         + b"</head>"
     )
-    with _patched_globals(_start_tag_match_end=counting_scan):
+    with _patched_attr(_CardMetadataParser, "parse_starttag", counting_scan):
         card, img = _parse_embed_metadata(
-            "https://example.com/", og_complete_head, "text/html", meta_charset=None
+            "https://example.com/", _HtmlHead(og_complete_head, None), "text/html"
         )
     _check_equal((card["title"], card["description"], img), ("Title", "Desc", "https://example.com/a.jpg"))
-    if EXACT_START_TAG_SCAN:
-        _check_equal(len(scanned_tags), 4)  # <head> + 3 <meta> tags; 200 <link>s skipped
+    _check_equal(len(scanned_tags), 4)  # <head> + 3 <meta> tags; 200 <link>s skipped
 
     name_then_prop_head = (
         b"<head><title>Fallback</title>"
@@ -8110,9 +8228,9 @@ def test_second_pass_performance_optimizations():
         "import sys\n"
         f"sys.path.insert(0, {str(Path(bsky.__file__).resolve().parent)!r})\n"
         "import create_bsky_post as b\n"
-        "before = b._IMAGE_WORKER_LOADED\n"
-        "fmt = b._preflight_image(b'\\xff\\xd8\\xff\\xe0')\n"
-        "after = b._IMAGE_WORKER_LOADED\n"
+        "before = bool(b._image_preflight.cache_info().currsize)\n"
+        "fmt = b._image_preflight()[0](b'\\xff\\xd8\\xff\\xe0')\n"
+        "after = bool(b._image_preflight.cache_info().currsize)\n"
         "print(before, fmt, after)\n"
     )
     completed = subprocess.run(
@@ -8131,6 +8249,7 @@ def test_second_pass_performance_optimizations():
     _check(bsky._normalize_service_url_cached.cache_info().hits >= 1)
 
 
+@_offline_blob_dns()
 def test_second_pass_security_fixes():
     # S1: _original_image_urls enforces public HTTPS origin + #atproto_pds on didDoc
     # endpoints, and validates session["did"] and raw SHA-256 blob CIDs.
@@ -8198,7 +8317,7 @@ def test_second_pass_security_fixes():
     _check_equal(net_calls, [])
 
     worker_spawns: List[Any] = []
-    with _patched_attr(subprocess, "run", lambda *a, **k: worker_spawns.append(1)):
+    with _patched_attr(subprocess, "Popen", lambda *a, **k: worker_spawns.append(1)):
         with _check_raises(ValueError, "worker accepted >4 images", contains="At most"):
             _inspect_images_in_worker([b"x"] * (MAX_IMAGES_PER_POST + 1))
     _check_equal(worker_spawns, [])
@@ -8248,13 +8367,9 @@ def test_second_pass_security_fixes():
             fetch_embed_url_card("https://pds.example", "bad token\r\n", "https://example.com/")
     _check_equal(downloads, [])
 
-    # S5: _warn and _warn_if_old_pillow sanitize terminal control & BiDi characters centrally.
     err_buf = io.StringIO()
-    with _patched_attr(sys, "stderr", err_buf), _patched_globals(
-        _WARNED_OLD_PILLOW=False,
-        _installed_pillow_version=lambda: "9.0.0\x1b[31m\u202e",
-    ):
-        _warn_if_old_pillow()
+    with _patched_attr(sys, "stderr", err_buf):
+        _warn("message\x1b[31m\u202e")
     rendered_warn = err_buf.getvalue()
     _check("\x1b" not in rendered_warn and "\u202e" not in rendered_warn, repr(rendered_warn))
     _check("\\x1b" in rendered_warn and "\\u202e" in rendered_warn, repr(rendered_warn))
@@ -8312,6 +8427,529 @@ def test_second_pass_bloat_and_dead_code_cleanup():
     # B7: _require_post_collection rejects non-post collections with caller context.
     with _check_raises(ValueError, "accepted list URI as post", contains="Reply target must reference an app.bsky.feed.post"):
         _require_post_collection(parse_uri("at://did:plc:me/app.bsky.graph.list/3k"), "Reply target")
+
+
+def test_apostrophe_urls_do_not_resolve_path_mentions():
+    lookups = []
+    for url in (
+        "https://example.org/O'Connor/@alice.example",
+        "https://example.org/?name='alice'&user=@alice.example",
+        "https://example.org/?name='alice'",
+    ):
+        for wrapper in ("{}", "'{}'.", '"{}"', "({})"):
+            text = "☕ " + wrapper.format(url)
+            with _patched_globals(_resolve_handle=lambda *args: lookups.append(args)):
+                facets = parse_facets("https://pds.example", text)
+            _check_equal(len(facets), 1)
+            _check_equal(facets[0]["features"], [{"$type": "app.bsky.richtext.facet#link", "uri": url}])
+            index = facets[0]["index"]
+            _check_equal(text.encode()[index["byteStart"]:index["byteEnd"]], url.encode())
+    _check_equal(lookups, [])
+
+
+def test_post_text_grapheme_limits_before_login_and_after_append():
+    args = argparse.Namespace(
+        handle="alice.test", password="test", pds_url="https://pds.example",
+        record_service_url="https://records.example", allow_insecure_pds=False,
+        image=None, alt_text=None, embed_url=None, embed_ref=None, lang=None, reply_to=None,
+    )
+    calls = []
+    with _patched_globals(bsky_login_session=lambda *_a: calls.append("login"),
+                          _prepare_validated_images=lambda *_a: calls.append("prepare")):
+        for cluster in ("x", "é", "e\u0301", "\r\n", "a\uff9e", "a\uff9f", "🇺🇸",
+                        "👨‍👩‍👧‍👦", " \U0001f3fb", "\u06001"):
+            for image in (None, ["photo.jpg"]):
+                args.image = image
+                args.text = "x" * 299 + cluster
+                validate_args(args)
+                args.text += "y"
+                with _check_raises(ValueError, "CLI allowed 301 graphemes", contains="300-character"):
+                    validate_args(args)
+                with _check_raises(ValueError, "login before size check", contains="300-character"):
+                    create_post(args)
+    _check_equal(calls, [])
+    _validate_text_length("a" + "\u0301" * 1498 + "€")
+    with _check_raises(ValueError, "3,001 UTF-8 bytes accepted", contains="byte limit"):
+        _validate_text_length("a" + "\u0301" * 1500)
+
+    url = "https://pds.example/xrpc/com.atproto.sync.getBlob?did=did:plc:me&cid=" + _raw_blob_cid(b"a")
+    suffix = "\n\n" + ORIGINAL_IMAGE_POST_PREFIX.format(format="JPG") + url
+    args.original_link_in_post = True
+    args.image = ["photo.jpg"]
+    for mark in ("a\uff9e", "a\uff9f", "👨‍👩‍👧‍👦"):
+        args.text = mark + "x" * (299 - len(suffix))
+        validate_args(args)
+        post = {"text": args.text, "embed": _test_image_embed(1)}
+        _append_original_links_to_post(post, [url])
+        _check_equal(post["text"], args.text + suffix)
+        index = post["facets"][0]["index"]
+        _check_equal(post["text"].encode()[index["byteStart"]:index["byteEnd"]], url.encode())
+        post = {"text": args.text + "x", "embed": _test_image_embed(1)}
+        with _check_raises(ValueError, "301 after append", contains="300-character"):
+            _append_original_links_to_post(post, [url])
+        _check_equal(post, {"text": args.text + "x", "embed": _test_image_embed(1)})
+
+
+def test_create_redirect_reconciles_only_at_original_service():
+    post = {"text": "hello"}
+    ref = _created_ref()
+    for status in (301, 302, 303, 307, 308):
+        calls = []
+
+        class Session(_FakeApiSession):
+            def request(self, method, url, **kwargs):
+                calls.append((method, url))
+                _check_equal(kwargs["allow_redirects"], False)
+                if method == "POST":
+                    _check_equal(kwargs["json"]["rkey"], "3kabc")
+                    response = _FakeJsonResponse(status, {})
+                    response.headers["Location"] = "https://other.example/redirect"
+                    return response
+                _check_equal(kwargs["params"], _post_record_key("did:plc:me", "3kabc"))
+                return _FakeJsonResponse(200, dict(ref, value=post))
+
+        with _patched_globals(_new_tid=lambda: "3kabc", _new_session=lambda: Session(None)), \
+                _patched_attr(sys, "stderr", io.StringIO()):
+            result = _publish_post("https://pds.example", "token", "did:plc:me", post, verbose=False)
+        _check_equal(result, ref)
+        _check_equal(calls, [
+            ("POST", "https://pds.example/xrpc/com.atproto.repo.createRecord"),
+            ("GET", "https://pds.example/xrpc/com.atproto.repo.getRecord"),
+        ])
+
+
+def test_uncertain_create_requires_the_full_stored_record():
+    expected = {"text": "hello", "embed": {"images": [{"aspectRatio": {"width": 1}}]}}
+    ref = _created_ref()
+    for retry in (False, True):
+        for matches, value in (
+            (False, {}), (False, {"value": dict(expected, text="other")}),
+            (False, {"value": {"text": "hello"}}),
+            (False, {"value": dict(expected, embed={"images": [{"aspectRatio": {"width": True}}]})}),
+            (True, {"value": dict(reversed(list(expected.items())))}),
+        ):
+            calls = []
+            replies = [_FakeJsonResponse(200, dict(ref, **value))]
+            if retry:
+                replies.insert(0, _FakeJsonResponse(400, {"error": "RecordNotFound"}))
+
+            def create(_pds, _token, _did, _post, rkey, **_kwargs):
+                calls.append(rkey)
+                raise requests.Timeout("uncertain")
+
+            def publish():
+                return _publish_post("https://pds.example", "token", "did:plc:me", expected, verbose=False)
+
+            with _patched_globals(_new_tid=lambda: "3kabc", _create_post_record=create,
+                                  _new_session=lambda: _FakeApiSession(replies.pop(0))), \
+                    _patched_attr(sys, "stderr", io.StringIO()) as err:
+                if matches:
+                    _check_equal(publish(), ref)
+                else:
+                    with _check_raises(ValueError, "accepted wrong post", contains=ref["uri"]):
+                        publish()
+                    _check(ref["uri"] in err.getvalue())
+            _check_equal(calls, ["3kabc"] * (2 if retry else 1))
+            _check_equal(replies, [])
+
+
+def test_publish_interruption_identifies_the_candidate_uri():
+    for stop in range(4):
+        calls = []
+
+        def create(*_a, **_k):
+            calls.append("write")
+            if len(calls) == stop + 1:
+                raise KeyboardInterrupt()
+            raise requests.Timeout("uncertain")
+
+        def lookup(*_a):
+            calls.append("read")
+            if len(calls) == stop + 1:
+                raise KeyboardInterrupt()
+            return None
+
+        with _patched_globals(_new_tid=lambda: "3kabc", _create_post_record=create, _existing_post=lookup), \
+                _patched_attr(sys, "stderr", io.StringIO()) as err, \
+                _check_raises(KeyboardInterrupt, "interrupt swallowed"):
+            _publish_post("https://pds.example", "token", "did:plc:me", {}, verbose=False)
+        _check_equal(calls, ["write", "read", "write", "read"][:stop + 1])
+        _check(_created_ref()["uri"] in err.getvalue())
+
+
+def test_receipt_failure_preserves_confirmed_uri():
+    args = argparse.Namespace(pds_url="https://pds.example", handle="alice.test", password="test",
+                              image=None, embed_url=None, embed_ref=None, verbose=False)
+    for failure in ("write", "flush", "interrupt"):
+        calls = []
+
+        class Output(io.StringIO):
+            def write(self, text):
+                if failure == "write":
+                    raise BrokenPipeError()
+                return super().write(text)
+
+            def flush(self):
+                if failure == "interrupt":
+                    raise KeyboardInterrupt()
+                if failure == "flush":
+                    raise OSError(errno.ENOSPC, "full")
+
+        def publish(*_a, **_k):
+            calls.append("publish")
+            return _created_ref()
+
+        with _patched_globals(
+            bsky_login_session=lambda *_a: {"accessJwt": "a", "did": "did:plc:me", "refreshJwt": "r"},
+            bsky_logout_session=lambda *_a: calls.append("logout"),
+            _build_post_record=lambda *_a: {"text": "hello"}, _publish_post=publish,
+        ), _patched_attr(sys, "stdout", Output()), _patched_attr(sys, "stderr", io.StringIO()) as err:
+            if failure == "interrupt":
+                with _check_raises(KeyboardInterrupt, "receipt interrupt swallowed"):
+                    create_post(args)
+                _check("Post published as " + _created_ref()["uri"] in err.getvalue())
+            else:
+                with _check_raises(ValueError, "receipt failure lost URI",
+                                   contains="Post published as " + _created_ref()["uri"]):
+                    create_post(args)
+        _check_equal(calls, ["publish"] if failure == "interrupt" else ["publish", "logout"])
+
+
+def test_cli_failed_final_flush_preserves_exit_status():
+    if not sys.platform.startswith("linux") or not Path("/dev/full").is_char_device():
+        return
+    # Exercise interpreter shutdown with the real buffered stdout. Both
+    # network operations are replaced before entering the CLI.
+    probe = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import create_bsky_post as b
+b.__name__ = "__main__"
+b.bsky_login_session = lambda *_: {"accessJwt": "a", "did": "did:plc:me"}
+b._publish_post = lambda *a, **kw: {"uri": "at://did:plc:me/app.bsky.feed.post/3kabc", "cid": "test"}
+os.environ.update(ATP_AUTH_HANDLE="alice.test", ATP_AUTH_PASSWORD="test")
+os.environ.pop("ATP_PDS_HOST", None)
+os.environ.pop("ATP_RECORD_SERVICE_HOST", None)
+sys.argv = ["create_bsky_post.py", "hello"]
+b.main()
+"""
+    with open("/dev/full", "wb") as full:
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", probe, str(Path(bsky.__file__).resolve().parent)],
+            stdout=full, stderr=subprocess.PIPE, text=True, timeout=15,
+        )
+    _check_equal(result.returncode, 1)
+    _check("Post published as " + _created_ref()["uri"] in result.stderr, result.stderr)
+    _check("Exception ignored" not in result.stderr, result.stderr)
+
+
+def test_weak_cp932_requires_corroboration():
+    detector = types.SimpleNamespace(detect=lambda _: {"encoding": "CP932", "confidence": 0.17})
+    with _patched_globals(_charset_detector=lambda: detector):
+        jp = "<title>日本語テスト</title>" + "<!--テスト-->" * 100
+        _check_equal(_decode_html_head(jp.encode("cp932"), None), jp)
+        western = b"<title>Caf\xe9 au lait</title>"
+        _check_equal(_decode_html_head(western, None), western.decode("cp1252"))
+        _check_equal(_decode_html_head(jp.encode("cp932"), "text/html; charset=windows-1252"),
+                     jp.encode("cp932").decode("cp1252", "replace"))
+
+
+def test_duplicate_snapshots_share_validation_and_upload():
+    seen = []
+    sent = []
+    reads = iter([b"a", b"bb", b"a", b"a"])
+
+    def inspect(images):
+        seen.extend(images)
+        return [dict(width=len(data), height=1, mimetype="image/png") for data, _ in images]
+
+    def upload(_pds, _token, data, mime, *, concurrent_bytes):
+        sent.append((data, concurrent_bytes))
+        return {"ref": {"$link": data.decode()}, "mimeType": mime}
+
+    with _patched_globals(_read_image_file=lambda _: next(reads), inspect_images=inspect,
+                          upload_file=upload):
+        prepared = prepare_images(["same", "same", "other", "same"], list("ABCD"))
+        items = upload_images("pds", "token", prepared)["images"]
+        _check_equal(seen, [(b"a", "same"), (b"bb", "same")])
+        _check_equal(sorted(sent), [(b"a", 3), (b"bb", 3)])
+        _check_equal([(x["alt"], x["aspectRatio"]["width"], x["image"]["ref"]["$link"])
+                      for x in items], [("A", 1, "a"), ("B", 2, "bb"), ("C", 1, "a"), ("D", 1, "a")])
+        items[0]["image"]["ref"]["$link"] = "changed"
+        _check_equal(items[2]["image"]["ref"]["$link"], "a")
+        sent.clear()
+        upload_images("pds", "token", prepared[2:])
+        _check_equal(sent, [(b"a", None)])
+
+
+def test_idle_deadline_worker_releases_job():
+    import gc
+    import weakref
+
+    class Payload:
+        pass
+
+    pool = _ApiSessionPool()
+    token = _API_SESSION_POOL.set(pool)
+    idle = threading.Event()
+    original = pool.return_worker
+
+    def returned(worker):
+        result = original(worker)
+        idle.set()
+        return result
+
+    try:
+        with _patched_attr(pool, "return_worker", returned):
+            payload = Payload()
+            ref = weakref.ref(payload)
+            _run_before_download_deadline(lambda keep=payload: None, time.monotonic() + 5, "test")
+            del payload
+            _check(idle.wait(3))
+            gc.collect()
+            _check(ref() is None, "idle worker retained the last payload")
+    finally:
+        _API_SESSION_POOL.reset(token)
+        pool.close()
+
+
+def test_cache_clones_after_unlock():
+    pool = _ApiSessionPool()
+
+    def clone(value):
+        _check(pool._lock.acquire(False), "cache lock held during clone")
+        pool._lock.release()
+        return _clone_json_value(value)
+
+    def fetch(*args):
+        return {"value": [{"x": 1}]}
+
+    try:
+        with _patched_globals(_clone_json_value=clone):
+            for _ in range(3):
+                result = pool.get_record("https://example.org", "uri", fetch)
+                _check_equal(result["value"][0]["x"], 1)
+                result["value"][0]["x"] = 2
+    finally:
+        pool.close()
+
+
+def test_failed_assembly_hands_off_live_request():
+    started = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    logged_out = []
+
+    class Session:
+        def request(self, *args, **kwargs):
+            started.set()
+            release.wait(5)
+            return None
+
+        def close(self):
+            closed.set()
+
+    def fail(*args):
+        _check(started.wait(3), "no upload started")
+        raise ValueError("bad reply")
+
+    def logout(*args):
+        _check(_ASSEMBLY_STOP.get() is None)
+        logged_out.append(args[-1])
+
+    args = argparse.Namespace(
+        pds_url="https://pds.example", record_service_url="https://records.example",
+        handle="alice.test", password="secret", verbose=False, text="hello", lang=None,
+        reply_to="at://did:plc:a/app.bsky.feed.post/1", embed_ref=None, embed_url=None,
+        image=["one"], prepared_images=[_prepared_png()],
+    )
+    try:
+        with _patched_globals(
+            _new_session=Session, get_reply_refs=fail, bsky_logout_session=logout,
+            bsky_login_session=lambda *_: dict(accessJwt="access", refreshJwt="refresh", did="did:plc:a"),
+            _publish_post=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("published")),
+        ), _check_raises(ValueError, "reply failure lost", contains="bad reply"):
+            create_post(args)
+        _check_equal(logged_out, ["refresh"])
+        _check(not closed.is_set(), "closed an active session")
+    finally:
+        release.set()
+    _check(closed.wait(3), "abandoned session leaked")
+
+
+def test_cancelled_assembly_skips_queued_lookups_and_thumbnail():
+    stop = threading.Event()
+    token = _ASSEMBLY_STOP.set(stop)
+    started = []
+
+    def first():
+        started.append("first")
+        raise ValueError("failed")
+
+    try:
+        with _check_raises(ValueError, "lost first failure", contains="failed"):
+            _run_concurrently([first, lambda: started.append("queued")], max_workers=1)
+        with _patched_globals(
+            _safe_download=lambda *_: (b"image", None, None),
+            inspect_image=lambda *_, **kw: {"mimetype": "image/png"},
+            upload_file=lambda *_: started.append("uploaded"),
+        ), _check_raises(_AssemblyCancelled, "thumbnail ignored cancellation"):
+            _attach_external_thumb({}, "pds", "token", "https://example.org", "/image")
+        _check_equal(started, ["first"])
+    finally:
+        _ASSEMBLY_STOP.reset(token)
+
+
+def test_image_worker_wait_fallback_and_timeout():
+    def denied(pid):
+        raise PermissionError()
+
+    with subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"]) as proc:
+        with contextlib.ExitStack() as stack:
+            if hasattr(os, "pidfd_open"):
+                stack.enter_context(_patched_attr(os, "pidfd_open", denied))
+            _check_equal(_wait_for_image_worker(proc, 5), 7)
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"]) as proc:
+        try:
+            with _check_raises(subprocess.TimeoutExpired, "live child escaped deadline"):
+                _wait_for_image_worker(proc, 0.01)
+        finally:
+            proc.kill()
+            proc.wait()
+
+
+def test_simple_tag_shortcut_matches_window_parser():
+    for tag in ('<link rel="icon" href="a>b">', '<script src=x/>ignored</script>',
+                '<META property=og:title content=first>', '<link a=="b>c">',
+                '<style>body {color: red}</style>', '<title>A &amp; B</title>', '<link />'):
+        head = "<head>" + tag + "<meta property=og:title content=last></head>"
+        with _patched_globals(EXACT_START_TAG_SCAN=False):
+            expected = _card_metadata(head)
+        for split in range(len(tag) + 1):
+            parser = _CardMetadataParser()
+            parser.feed(head[:6 + split])
+            parser.feed(head[6 + split:-7])
+            _check_equal(parser.by_property, {k: v for k, v in expected[0].items() if v})
+            _check_equal(parser.title(), expected[1])
+
+
+def test_stdin_limit_precedes_whitespace_normalization_and_decoding():
+    chosen = []
+    argv = ["post", "--text-stdin", "--image", "photo.png"]
+    env = {"ATP_AUTH_HANDLE": "alice.test", "ATP_AUTH_PASSWORD": "dummy"}
+    with _patched_attr(sys, "argv", argv), _patched_attr(os, "environ", env), \
+            _patched_globals(_post_validated=chosen.append):
+        for raw in (b" " * (MAX_POST_BYTES + 1) + b"caption", b"x" * MAX_POST_BYTES + b"\xc3\xa9"):
+            stream = io.BytesIO(raw)
+            with _patched_attr(sys, "stdin", types.SimpleNamespace(buffer=stream)), \
+                    _check_raises(SystemExit, "oversized stdin accepted", contains="3,000-byte limit"):
+                main()
+            _check_equal(stream.tell(), MAX_POST_BYTES + 1)
+        _check_equal(chosen, [])
+        exact = ("a" + "\u0301" * 1498 + "€").encode()
+        _check_equal(len(exact), MAX_POST_BYTES)
+        with _patched_attr(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(exact))):
+            main()
+        _check_equal([a.text for a in chosen], [exact.decode()])
+
+
+def test_cli_binds_env_secret_and_treats_stdin_literally():
+    chosen = []
+    env = dict(ATP_AUTH_HANDLE="alice.test", ATP_AUTH_PASSWORD="dummy")
+    option = "--pds-url=https://other.example"
+
+    def cli(*argv, data=b""):
+        with _patched_attr(sys, "argv", ["helper", *argv]), \
+                _patched_attr(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(data))), \
+                _patched_attr(os, "environ", env), _patched_globals(_post_validated=chosen.append), \
+                _patched_attr(sys, "stderr", io.StringIO()):
+            main()
+
+    with _check_raises(SystemExit, "redirected environment secret", contains="ATP_PDS_HOST"):
+        cli("--image", "fake.jpg", option)
+    for argv in (("--pds-u=https://other.example", "abc"), ("abc", "--text-stdin")):
+        with _check_raises(SystemExit, "ambiguous CLI option accepted"):
+            cli(*argv)
+    for raw in (b"\xff", b"x" * (MAX_POST_BYTES + 1)):
+        with _check_raises(SystemExit, "accepted invalid stdin"):
+            cli("--text-stdin", data=raw)
+    _check_equal(chosen, [])
+    cli("--text-stdin", data=option.encode())
+    cli("--", option)
+    _check_equal([(a.pds_url, a.text) for a in chosen], [(DEFAULT_PDS_URL, option)] * 2)
+    env["ATP_PDS_HOST"] = "https://other.example"
+    cli(option, "ok")
+    _check_equal(chosen[-1].pds_url, env["ATP_PDS_HOST"])
+
+
+def test_card_policy_blocks_publication_and_avoids_http_requests():
+    urls = []
+
+    def fake(url, *args, **kwargs):
+        urls.append(url)
+        return b"<title>Preview</title>", url, "text/html"
+    with _offline_blob_dns(), _patched_attr(sys, "stderr", io.StringIO()) as err:
+        with _patched_globals(_safe_download=fake):
+            url = "http://public.example/path?ticket=dummy#fragment"
+            card = fetch_embed_url_card("https://pds.example", "token", url)
+            _check_equal(card["external"], {"uri": url, "title": "", "description": ""})
+            _check_equal(urls, [])
+            _check("full URL" in err.getvalue() and "dummy" not in err.getvalue())
+            card = fetch_embed_url_card("https://pds.example", "token", url, allow_http_preview=True)
+            _check_equal(card["external"]["title"], "Preview")
+            _check_equal(urls, [url])
+
+    published = []
+    args = argparse.Namespace(pds_url="https://pds.example", handle="alice.test", password="dummy",
+                              text="hi", image=None, embed_ref=None, reply_to=None, lang=None,
+                              verbose=False, embed_url="https://127.0.0.1/internal")
+    with _patched_globals(
+        bsky_login_session=lambda *_: dict(accessJwt="token", did="did:plc:a"),
+        _publish_post=lambda *a, **kw: published.append(a),
+    ), _check_raises(_DestinationRejected, "private link published"):
+        create_post(args)
+    _check_equal(published, [])
+
+
+def test_blob_host_private_dns_and_mixed_addresses():
+    rows = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443))
+            for ip in ("93.184.216.34", "127.0.0.1")]
+    with _patched_attr(socket, "getaddrinfo", lambda *a, **kw: rows):
+        _check_equal(_blob_download_target("https://pds.example"), None)
+        _check_equal(_original_image_curl_commands({}, ["https://pds.example/blob"]), [""])
+        with _check_raises(_DestinationRejected, "private DNS yielded a URL-only post"):
+            fetch_embed_url_card("https://pds.example", "token", "https://mixed.example")
+
+
+def test_link_with_no_verified_address_never_becomes_a_bare_card():
+    def unavailable(*args, **kwargs):
+        raise socket.gaierror("unresolved")
+
+    for resolver in (unavailable, lambda *a, **kw: []):
+        with _patched_attr(socket, "getaddrinfo", resolver), _check_raises(
+            _DestinationRejected, "unresolved hostname would be published"
+        ):
+            fetch_embed_url_card("https://pds.example", "token", "https://unresolved.example")
+
+
+def test_assembly_cache_keeps_only_reference_fields():
+    uri = "at://did:plc:alice/app.bsky.feed.post/test"
+    ref = {"uri": uri, "cid": _TEST_CID}
+    value = {"$type": "app.bsky.feed.post", "text": "unused",
+             "reply": {"root": dict(ref, extra="unused")}}
+    pool = _ApiSessionPool()
+    token = _API_SESSION_POOL.set(pool)
+    stop = _ASSEMBLY_STOP.set(threading.Event())
+    try:
+        with _patched_globals(_fetch_record_uncached=lambda *_: dict(ref, value=value)):
+            _check_equal(get_reply_refs("https://records.example", uri), {"parent": ref, "root": ref})
+        _check_equal(list(pool._records.values()), [
+            dict(ref, value={"$type": value["$type"], "reply": {"root": ref}})
+        ])
+    finally:
+        pool.close()
+        _ASSEMBLY_STOP.reset(stop)
+        _API_SESSION_POOL.reset(token)
 
 
 def run_self_tests() -> None:

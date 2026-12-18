@@ -11,7 +11,7 @@ Fork:
  https://github.com/CleasbyCode/jdvrif/blob/main/src/bsky/create_bsky_post.py
  https://github.com/CleasbyCode/cookbook/blob/main/python-bsky-post/create_bsky_post.py
  https://gist.github.com/CleasbyCode/1eb678ca1fa1975b1c1e20aeec33637e
- 
+
 See README.md and posting-via-the-bluesky-api.md for full usage and security notes.
 
 Features: rich-text facets (links, @mentions, #hashtags, $cashtags), replies
@@ -21,9 +21,10 @@ quote records (--embed-ref), BCP 47 --lang tags, custom PDS/record service,
 
 Original-image download links can be included as clickable post text
 (--original-link-in-post, one image) or in each image's alt text
-(--original-link-in-alt). Image posts also print download URLs and curl commands.
+(--original-link-in-alt). Image posts print download URLs and, when available,
+verified curl download commands.
 
-Requires Python 3.11+ and `pip install -r requirements.txt` (requests, pillow,
+Requires Python 3.11+ and `pip install -r requirements.txt` (requests, pillow, regex,
 chardet). Authenticate via ATP_AUTH_HANDLE and ATP_AUTH_PASSWORD (use an app
 password from https://bsky.app/settings/app-passwords, never your main password).
 
@@ -44,8 +45,6 @@ import codecs
 import errno
 import hashlib
 import html
-import importlib
-import io
 import ipaddress
 import json
 import math
@@ -60,7 +59,6 @@ import tempfile
 import threading
 import time
 import unicodedata
-import warnings
 # Pillow, subprocess and secrets are imported where they are used: the parent
 # never decodes an image (the worker does), and the others serve one step
 # each, so a text-only post or a usage error loads none of them.
@@ -73,7 +71,7 @@ from functools import lru_cache
 from http.cookiejar import DefaultCookiePolicy
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
 from urllib.parse import ParseResult, urlencode, urljoin, urlparse, urlunparse
 
 import idna
@@ -91,17 +89,28 @@ DEFAULT_RECORD_SERVICE_URL = "https://public.api.bsky.app"
 MAX_IMAGES_PER_POST = 4
 MAX_IMAGE_SIZE_BYTES = 2_000_000
 MAX_POST_BYTES = 3_000
+MAX_POST_GRAPHEMES = 300
 MAX_TAG_GRAPHEMES = 64
 MAX_TAG_BYTES = 640
 MAX_LANGS = 3
 MAX_EMBED_IMAGE_BYTES = 1_000_000
-MAX_API_RESPONSE_BYTES = 8_000_000
+# Limit decoded bytes before JSON parsing, including for compressed responses.
+MAX_API_RESPONSE_BYTES = 1_048_576
+API_RESPONSE_LIMITS = {
+    "resolveHandle": 16_384,
+    "createSession": 262_144,
+    "uploadBlob": 16_384,
+    "createRecord": 65_536,
+    "getRecord": MAX_API_RESPONSE_BYTES,
+    "error response": 65_536,
+}
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_IMAGE_DIMENSION = 16_384
 MAX_IMAGE_DECODE_SECONDS = 5.0
 MAX_IMAGE_WORKER_STARTUP_SECONDS = 15.0  # separate allowance for child interpreter + Pillow import
 MAX_IMAGE_WORKER_MEMORY_BYTES = 768 * 1024 * 1024
 MAX_IMAGE_WORKER_REPLY_BYTES = 16 * 1024
+REMOTE_PILLOW_VERSION = "13.0.0"  # Keep in sync with requirements.txt.
 MAX_IMAGE_FRAMES = 100
 MAX_IMAGE_DECODED_PIXELS = 80_000_000
 MAX_EXTERNAL_TITLE_CHARS = 300
@@ -110,7 +119,6 @@ MAX_ALT_TEXT_CHARS = 2_000  # mirrors official composer limit
 MAX_ERROR_DETAIL_CHARS = 300
 MAX_ERROR_NAME_CHARS = 100
 MAX_ECHOED_HEADER_CHARS = 100
-MAX_VERBOSE_ERROR_BODY_CHARS = 64 * 1024
 MAX_WORKER_ERROR_CHARS = 512
 # Escaped in remote text before printing: C0/C1 controls, DEL, line/paragraph
 # separators, and Unicode BiDi controls ("Trojan Source").
@@ -157,7 +165,7 @@ HANDLE_REGEX = re.compile(
 # suffixes reject whole rather than backtracking to a shorter handle.
 MENTION_REGEX = re.compile(r"(?<![\w@])(@[A-Za-z0-9.-]+)")
 URL_REGEX = re.compile(
-    r"(?<![\w/])((?:https?://)[^\s<>'\"`\u200b]+)",
+    r"(?<![\w/])((?:https?://)[^\s<>\"`\u200b]+)",
     re.IGNORECASE,
 )
 # Mirrors official composer hashtag/cashtag boundaries.
@@ -338,8 +346,9 @@ class _DeadlineWorker:
             job = self._jobs.get()
             if job is None:
                 return
-            action, deliver = job
-            if not _run_deadline_job(action, deliver) or not self._pool.return_worker(self):
+            completed = _run_deadline_job(*job)
+            del job  # Release request bodies and responses before going idle.
+            if not completed or not self._pool.return_worker(self):
                 return
 
     def submit(
@@ -453,16 +462,17 @@ class _ApiSessionPool:
         wait_operation: Optional[str] = None,
     ) -> Any:
         with self._lock:
-            if key in cache:
-                cached = cache[key]
-                return cached if clone is None else clone(cached)
-            slot = inflight.get(key)
-            if slot is None:
-                slot = _InFlightLookup()
-                inflight[key] = slot
-                leader = True
-            else:
-                leader = False
+            cached = cache.get(key, _UNSET)
+            if cached is _UNSET:
+                slot = inflight.get(key)
+                leader = slot is None
+                if leader:
+                    slot = _InFlightLookup()
+                    inflight[key] = slot
+
+        # Published snapshots are never mutated by the pool.
+        if cached is not _UNSET:
+            return cached if clone is None else clone(cached)
 
         if leader:
             outer_deadline = _DOWNLOAD_DEADLINE.get()
@@ -774,7 +784,8 @@ def _is_loopback_hostname(hostname: str) -> bool:
         return False
 
 
-def _normalize_service_url_uncached(
+@lru_cache(maxsize=64)
+def _normalize_service_url_cached(
     service_url: str,
     service_name: str,
     allow_insecure: bool,
@@ -812,24 +823,13 @@ def _normalize_service_url_uncached(
     return f"{scheme}://{_bracketed_host(hostname, parsed.port)}"
 
 
-@lru_cache(maxsize=64)
-def _normalize_service_url_cached(
-    service_url: str,
-    service_name: str,
-    allow_insecure: bool,
-) -> str:
-    return _normalize_service_url_uncached(service_url, service_name, allow_insecure)
-
-
 def normalize_service_url(
     service_url: str,
     *,
     service_name: str,
     allow_insecure: bool = False,
 ) -> str:
-    if isinstance(service_url, str) and _ascii_hostname is _DEFAULT_ASCII_HOSTNAME:
-        return _normalize_service_url_cached(service_url, service_name, bool(allow_insecure))
-    return _normalize_service_url_uncached(service_url, service_name, bool(allow_insecure))
+    return _normalize_service_url_cached(service_url, service_name, bool(allow_insecure))
 
 
 def _remaining_download_time(
@@ -855,6 +855,7 @@ def _network_deadline(timeout: float, *, subject: str) -> Iterator[float]:
     """
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError(f"{subject} timeout must be a positive finite number")
+    _check_assembly()
     outer_deadline = _DOWNLOAD_DEADLINE.get()
     requested_deadline = time.monotonic() + timeout
     deadline = (
@@ -869,6 +870,22 @@ def _network_deadline(timeout: float, *, subject: str) -> Iterator[float]:
     finally:
         _NETWORK_TIMEOUT_SUBJECT.reset(subject_token)
         _DOWNLOAD_DEADLINE.reset(deadline_token)
+
+
+class _AssemblyCancelled(Exception):
+    """Another required part of this post failed."""
+
+
+_ASSEMBLY_WAIT_SLICE = 0.05  # seconds between cancellation checks on blocking waits
+_ASSEMBLY_STOP: ContextVar[Optional[threading.Event]] = ContextVar(
+    "assembly_stop", default=None
+)
+
+
+def _check_assembly() -> None:
+    stop = _ASSEMBLY_STOP.get()
+    if stop is not None and stop.is_set():
+        raise _AssemblyCancelled()
 
 
 def _run_before_download_deadline(
@@ -907,8 +924,9 @@ def _run_before_download_deadline(
     # caller treats this like any other DeadlineExceeded and leaves cleanup to
     # `dispose_abandoned`, so run it here: no worker will.
     try:
+        _check_assembly()
         _remaining_download_time(deadline, operation)
-    except DeadlineExceeded:
+    except (DeadlineExceeded, _AssemblyCancelled):
         if on_abandon is not None:
             on_abandon()
         dispose(False, None)
@@ -969,9 +987,20 @@ def _run_before_download_deadline(
             )
             thread.start()
             submitted = True
-        succeeded, value = outcome.get(
-            timeout=_remaining_download_time(deadline, operation)
-        )
+        # Queue delivery wakes immediately on success. During assembly bound
+        # the wait for a sibling failure, using the same handoff as a timeout.
+        stop = _ASSEMBLY_STOP.get()
+        while True:
+            _check_assembly()
+            remaining = _remaining_download_time(deadline, operation)
+            try:
+                succeeded, value = outcome.get(
+                    timeout=remaining if stop is None else min(remaining, _ASSEMBLY_WAIT_SLICE)
+                )
+                break
+            except queue.Empty:
+                if stop is None or remaining <= _ASSEMBLY_WAIT_SLICE:
+                    raise
     except queue.Empty as exc:
         abandon_pending_outcome()
         raise DeadlineExceeded(
@@ -1058,24 +1087,33 @@ def _is_public_unicast_address(
     return True
 
 
+class _DestinationRejected(ValueError):
+    """Destination policy failures must not become URL-only posts."""
+
+
 def _resolve_public_url(url: str) -> tuple[ParseResult, str, List[str]]:
     """Parse, normalize, and resolve a URL to validated public IP targets."""
     parsed = _parse_url(url)
     # "%" only ever starts an IPv6 zone ("[fe80::1%eth0]") or a percent-escape
     # in a host; neither names a public host, and a zone would go out in Host.
     if "%" in (parsed.hostname or ""):
-        raise ValueError(f"Refusing to fetch {_url_for_log(url)!r}: invalid host")
+        raise _DestinationRejected(f"Refusing to fetch {_url_for_log(url)!r}: invalid host")
     scheme = parsed.scheme.lower()
     port = EXTERNAL_FETCH_PORTS[scheme]
     if parsed.port not in (None, port):
-        raise ValueError(
+        raise _DestinationRejected(
             f"Refusing to fetch port {parsed.port} of {_url_for_log(url)!r}: "
             f"only the {scheme} default port {port} is fetched"
         )
     # Resolve the same A-label that TLS sends as SNI and authenticates. The raw
     # Unicode name would go through CPython's IDNA2003 codec, which encodes
     # some labels ('ß', ZWJ) differently.
-    hostname = _ascii_hostname(parsed.hostname or "")
+    try:
+        hostname = _ascii_hostname(parsed.hostname or "")
+    except ValueError as exc:
+        raise _DestinationRejected("Invalid download host") from exc
+    if hostname.lower().removesuffix(".") == "localhost":
+        raise _DestinationRejected("Refusing to fetch non-public address for localhost")
     try:
         literal_ip: Optional[ipaddress.IPv4Address | ipaddress.IPv6Address] = (
             ipaddress.ip_address(hostname)
@@ -1084,7 +1122,7 @@ def _resolve_public_url(url: str) -> tuple[ParseResult, str, List[str]]:
         literal_ip = None
     if literal_ip is not None:
         if not _is_public_unicast_address(literal_ip):
-            raise ValueError(
+            raise _DestinationRejected(
                 f"Refusing to fetch non-public address {literal_ip} for host {hostname!r}"
             )
         return parsed, hostname, [str(literal_ip)]
@@ -1114,8 +1152,10 @@ def _resolve_public_url(url: str) -> tuple[ParseResult, str, List[str]]:
                 f"resolving {hostname!r}",
             )
         )
-    except socket.gaierror as exc:
-        raise ValueError(f"Could not resolve {hostname!r}: {exc}") from exc
+    except (OSError, DeadlineExceeded) as exc:
+        # Without an address the destination has never passed the public-IP
+        # check. Do not publish a private or mistyped name as a bare card.
+        raise _DestinationRejected("Could not verify the download host") from exc
 
     addresses: List[str] = []
     for info in infos:
@@ -1123,27 +1163,18 @@ def _resolve_public_url(url: str) -> tuple[ParseResult, str, List[str]]:
         ip = ipaddress.ip_address(address)
         ip = getattr(ip, "ipv4_mapped", None) or ip
         if not _is_public_unicast_address(ip):
-            raise ValueError(
+            raise _DestinationRejected(
                 f"Refusing to fetch non-public address {ip} for host {hostname!r}"
             )
         normalized = str(ip)
         if normalized not in addresses:
             addresses.append(normalized)
     if not addresses:
-        raise ValueError(f"Could not resolve {hostname!r} to an IP address")
+        raise _DestinationRejected("No addresses available for the download host")
     addresses = _interleave_address_families(addresses)
     if cache is not None:
         cache[cache_key] = list(addresses)
     return parsed, hostname, addresses
-
-
-def _public_url_addresses(url: str) -> tuple[ParseResult, List[str]]:
-    """Resolve a URL once and return only validated public connection targets."""
-    parsed, _, addresses = _resolve_public_url(url)
-    return parsed, addresses
-
-
-_DEFAULT_PUBLIC_URL_ADDRESSES = _public_url_addresses
 
 
 def _interleave_address_families(addresses: List[str]) -> List[str]:
@@ -1195,9 +1226,6 @@ def _ascii_hostname(hostname: str) -> str:
         raise ValueError(f"Invalid internationalized hostname: {hostname!r}") from exc
 
 
-_DEFAULT_ASCII_HOSTNAME = _ascii_hostname
-
-
 def _pinned_url(parsed: ParseResult, address: str) -> str:
     """Replace the URL authority with a previously validated IP literal."""
     return urlunparse(parsed._replace(netloc=_bracketed_host(address, parsed.port)))
@@ -1246,8 +1274,8 @@ class _PinnedHTTPSAdapter(HTTPAdapter):
     requirements.txt pins; older releases handle them differently, so the pin is
     load-bearing rather than cosmetic.
 
-    Each adapter also brings its own SSLContext. Without one, requests >= 2.32
-    hands every pool its process-wide `_preloaded_ssl_context`, and urllib3
+    Each adapter also brings its own SSLContext. Some Requests versions
+    default to a shared `_preloaded_ssl_context`. urllib3
     sets `check_hostname = False` on whatever context it gets once
     `assert_hostname` is set: that would switch OpenSSL's own hostname check
     off for every later API request, and mutate a context shared with
@@ -1282,9 +1310,6 @@ class _PinnedHTTPSAdapter(HTTPAdapter):
         super().init_poolmanager(connections, maxsize, block, **pool_kwargs)
 
 
-_DEFAULT_PINNED_HTTPS_ADAPTER = _PinnedHTTPSAdapter
-
-
 @contextmanager
 def _streamed_response_scope(
     response: requests.Response,
@@ -1305,11 +1330,7 @@ def _open_pinned_response(
     timeout: float,
 ) -> Iterator[requests.Response]:
     """Open one response using one of a bounded set of validated addresses."""
-    if _public_url_addresses is _DEFAULT_PUBLIC_URL_ADDRESSES:
-        parsed, hostname, addresses = _resolve_public_url(url)
-    else:
-        parsed, addresses = _public_url_addresses(url)
-        hostname = _ascii_hostname(parsed.hostname or "")
+    parsed, hostname, addresses = _resolve_public_url(url)
     deadline = _DOWNLOAD_DEADLINE.get()
     attempts = addresses[:MAX_DOWNLOAD_ADDRESS_ATTEMPTS]
     scheme = parsed.scheme.lower()
@@ -1329,11 +1350,7 @@ def _open_pinned_response(
 
         try:
             if scheme == "https":
-                adapter = (
-                    _PinnedHTTPSAdapter(hostname_no_dot, _prevalidated=True)
-                    if _PinnedHTTPSAdapter is _DEFAULT_PINNED_HTTPS_ADAPTER
-                    else _PinnedHTTPSAdapter(hostname_no_dot)
-                )
+                adapter = _PinnedHTTPSAdapter(hostname_no_dot, _prevalidated=True)
                 session.mount("https://", adapter)
             remaining = (
                 timeout
@@ -1430,13 +1447,17 @@ def _set_response_socket_timeout(resp: requests.Response, timeout: float) -> Non
 _UNSET = object()
 
 
+class _HtmlHead(NamedTuple):
+    data: bytes
+    charset: Optional[str]
+
+
 def _read_response_body(
     resp: requests.Response,
     max_bytes: int,
     *,
     html_head_only: bool = False,
-    meta_charset_out: Optional[List[Optional[str]]] = None,
-) -> bytes:
+) -> bytes | _HtmlHead:
     """Read a response body of at most `max_bytes` (or just the HTML head)."""
     # Unstripped to match urllib3's decoder lookup (padded values get no decoder).
     content_encoding = resp.headers.get("Content-Encoding", "").lower()
@@ -1478,7 +1499,7 @@ def _read_response_body(
             )
             _set_response_socket_timeout(resp, remaining)
 
-    def read_head() -> bytes:
+    def read_head() -> _HtmlHead:
         head = _HeadPrefix(max_bytes)
         if deadline is not None:
             head.set_deadline(deadline, subject=timeout_subject)
@@ -1487,10 +1508,7 @@ def _read_response_body(
             if chunk and head.feed(chunk):
                 break
             tighten_socket_deadline()
-        result = head.result()
-        if meta_charset_out is not None:
-            meta_charset_out[:] = [head.meta_charset]
-        return result
+        return _HtmlHead(head.result(), head.meta_charset)
 
     def read_body() -> bytes:
         body = bytearray()
@@ -1567,8 +1585,7 @@ def _safe_download(
     *,
     allowed_content_types: Optional[frozenset[str]] = None,
     html_head_only: bool = False,
-    meta_charset_out: Optional[List[Optional[str]]] = None,
-) -> tuple[bytes, str, Optional[str]]:
+) -> tuple[bytes | _HtmlHead, str, Optional[str]]:
     """Fetch a URL through pinned public addresses and return (body, final_url, content_type)."""
     with _network_deadline(timeout, subject="External download") as deadline:
         visited: set[str] = set()
@@ -1627,7 +1644,6 @@ def _safe_download(
                         resp,
                         max_bytes,
                         html_head_only=html_head_only,
-                        meta_charset_out=meta_charset_out,
                     ),
                     current,
                     resp.headers.get("Content-Type"),
@@ -1699,7 +1715,7 @@ def _open_api_response(
 
 
 class XrpcError(requests.HTTPError):
-    """An XRPC call answered with an error status; keeps the server's error name."""
+    """A failed XRPC call with an optional recognised error code."""
 
     def __init__(
         self,
@@ -1714,80 +1730,15 @@ class XrpcError(requests.HTTPError):
         self.hint = hint
 
 
-def _print_verbose_error_body(body: Any) -> None:
-    """Print an error body for --verbose: compact, iterative, and bounded in size."""
-    if body is None:
-        print("<error body could not be read>", file=sys.stderr)
-        return
-    limit = MAX_VERBOSE_ERROR_BODY_CHARS
-    count_limit = limit * 4
-    parts: List[str] = []
-    kept = omitted = 0
-    stopped_early = False
-
-    def emit(piece: str) -> bool:
-        nonlocal kept, omitted, stopped_early
-        if kept < limit:
-            take = limit - kept
-            parts.append(piece[:take])
-            kept += min(len(piece), take)
-            omitted += max(0, len(piece) - take)
-        else:
-            omitted += len(piece)
-        if omitted > count_limit:
-            stopped_early = True
-            return False
-        return True
-
-    # Stack entries: (0, value), (1, literal), (2, iter, is_dict, is_first)
-    stack: List[Any] = [(0, body)]
-    try:
-        while stack:
-            frame = stack.pop()
-            kind = frame[0]
-            if kind == 1:
-                if not emit(frame[1]):
-                    break
-            elif kind == 2:
-                iterator, is_dict, is_first = frame[1], frame[2], frame[3]
-                item = next(iterator, _UNSET)
-                if item is _UNSET:
-                    if not emit("}" if is_dict else "]"):
-                        break
-                else:
-                    stack.append((2, iterator, is_dict, False))
-                    if is_dict:
-                        key, val = item
-                        stack.extend(((0, val), (1, ": "), (0, key if isinstance(key, str) else str(key))))
-                    else:
-                        stack.append((0, item))
-                    if not is_first:
-                        stack.append((1, ", "))
-            else:
-                value = frame[1]
-                if isinstance(value, (list, tuple)):
-                    if not emit("["):
-                        break
-                    stack.append((2, iter(value), False, True))
-                elif isinstance(value, dict):
-                    if not emit("{"):
-                        break
-                    stack.append((2, iter(value.items()), True, True))
-                elif isinstance(value, str) and len(value) > count_limit:
-                    emit(json.dumps(value[:limit]))
-                    stopped_early = True
-                    break
-                elif not emit(json.dumps(value)):
-                    break
-    except (TypeError, ValueError, RecursionError):
-        print("<error body too deeply nested to print>", file=sys.stderr)
-        return
-    text = "".join(parts)
-    if stopped_early:
-        text = f"{text}… (truncated)"
-    elif omitted:
-        text = f"{text}… ({omitted:,} more characters)"
-    print(text, file=sys.stderr)
+# Never render arbitrary XRPC fields. A service may echo request secrets
+# in the error name, message or an unexpected nested field.
+_SAFE_XRPC_ERRORS = {code.lower(): code for code in (
+    "AuthFactorTokenRequired", "AuthenticationRequired", "AccountTakedown",
+    "RateLimitExceeded", "InvalidRequest", "InvalidToken", "ExpiredToken",
+    "InvalidPassword", "AccountNotFound", "RecordNotFound", "RepoNotFound",
+    "BlobTooLarge", "InvalidMimeType", "InvalidRecord", "InvalidSwap",
+    "Forbidden", "InternalServerError", "UpstreamFailure",
+)}
 
 
 def _raise_for_xrpc(
@@ -1798,40 +1749,54 @@ def _raise_for_xrpc(
     hints: Optional[Dict[str, str]] = None,
     verbose: bool = False,
 ) -> None:
-    """Refuse a redirected or failed API response, reporting what the server said.
-
-    A 3xx is never followed: the request may carry credentials or a blob.
-    Errors are raised with the XRPC error name and message; `hints` maps
-    lower-cased error names to a remedy, kept as the error's `hint`.
-    """
+    """Report status and recognised error codes using only local strings."""
     if 300 <= resp.status_code < 400:
         raise ValueError(f"Refusing redirect from {method} request")
     # Not resp.ok: that passes 1xx (e.g. 101) and 600-999 as success.
     if 200 <= resp.status_code < 300:
         return
-    body = _error_response_body(resp, keep_raw=verbose)
-    if verbose:
-        _print_verbose_error_body(body)
-    error_name = _api_error_name(body)
+    error_name = _api_error_name(_error_response_body(resp))
     hint = (hints or {}).get((error_name or "").lower())
-    # _api_error_summary already sanitizes the server's text.
+    suffix = f" ({error_name})" if error_name else ""
+    summary = f"{label or method} failed with HTTP {resp.status_code}{suffix}."
+    if verbose:
+        _warn(summary)
     raise XrpcError(
-        f"{label or method} failed with HTTP {resp.status_code}"
-        f"{_api_error_summary(body)}.",
+        summary,
         response=resp,
         error_name=error_name,
         hint=hint,
     )
 
 
+_JSON_PUNCTUATION = re.compile(r'\\.|["{}\[\],]')
+
+
 def _decode_json(body: bytes, context: str) -> Any:
-    # The byte cap does not bound nesting depth: a few tens of KB of brackets
-    # exhaust the recursion limit, so that failure is reported like any other
-    # malformed body. (JSONDecodeError and UnicodeDecodeError are ValueErrors.)
+    # Check structure before allocating containers. For well-formed JSON,
+    # openings and commas bound container and element counts. Ignore strings
+    # and escaped quotes. Decode UTF-8 once so the parser sees the same text.
     try:
-        return json.loads(body)
+        text = body.decode("utf-8-sig")
+        quoted = False
+        depth = count = 0
+        for match in _JSON_PUNCTUATION.finditer(text):
+            char = match[0]
+            if char == '"':
+                quoted = not quoted
+            elif not quoted:
+                if char in ("[", "{"):
+                    depth += 1
+                    count += 1
+                elif char == ",":
+                    count += 1
+                elif char in ("]", "}"):
+                    depth -= 1
+                if depth > 64 or count > 16_384:
+                    raise ValueError("JSON structure limit exceeded")
+        return json.loads(text)
     except (ValueError, RecursionError) as exc:
-        raise ValueError(f"{context} returned a non-JSON response") from exc
+        raise ValueError(f"{context} returned a non-JSON response or exceeded JSON limits") from exc
 
 
 def _decode_json_object(body: bytes, context: str) -> Dict[str, Any]:
@@ -1843,55 +1808,23 @@ def _decode_json_object(body: bytes, context: str) -> Dict[str, Any]:
 
 def _json_object(resp: requests.Response, context: str) -> Dict[str, Any]:
     return _decode_json_object(
-        _read_response_body(resp, MAX_API_RESPONSE_BYTES), context
+        _read_response_body(resp, API_RESPONSE_LIMITS.get(context, MAX_API_RESPONSE_BYTES)), context
     )
 
 
-def _error_response_body(resp: requests.Response, *, keep_raw: bool = False) -> Any:
-    """Best-effort body of an error response; never hides the status itself.
-
-    A body that is not JSON is decoded as text only with `keep_raw` (--verbose
-    prints it); nothing else reads it.
-    """
-    # The status line already arrived, so a body that cannot be read (cut
-    # off, undecodable, timed out) must not turn a definite 4xx into a
-    # transport error: createRecord would retry a rejected post, and
-    # getRecord's 404 would no longer mean "not found". A timed-out read
-    # marks its response handed off, so the opener will not close it.
+def _error_response_body(resp: requests.Response) -> Optional[Dict]:
+    # Preserve the known HTTP status even on a truncated or oversized body.
     try:
-        body = _read_response_body(resp, MAX_API_RESPONSE_BYTES)
+        return _json_object(resp, "error response")
     except (ValueError, requests.RequestException):
         return None
-    try:
-        return _decode_json(body, "error response")
-    except ValueError:
-        if not keep_raw:
-            return None
-        # Decode only a bounded prefix for --verbose so an 8 MB non-JSON error
-        # body is never decoded and JSON-escaped in full just to print 64 KiB.
-        sample = body[:MAX_VERBOSE_ERROR_BODY_CHARS + 1]
-        return {"raw": sample.decode("UTF-8", errors="replace")}
 
 
-def _api_error_name(body: Any) -> Optional[str]:
-    if not isinstance(body, dict):
-        return None
-    error_name = body.get("error")
-    return error_name if isinstance(error_name, str) and error_name else None
-
-
-def _api_error_summary(body: Any) -> str:
-    """Render an XRPC error body as a short ` (Name: message)` suffix."""
-    error_name = _api_error_name(body)
-    if error_name is None:
-        return ""
-    safe_name = _terminal_safe(_grapheme_safe_prefix(error_name, MAX_ERROR_NAME_CHARS))
-    message = body.get("message")  # a dict: _api_error_name found an error name
-    message = message.strip() if isinstance(message, str) else ""
-    if message:
-        detail = _terminal_safe(_grapheme_safe_prefix(message, MAX_ERROR_DETAIL_CHARS))
-        return f" ({safe_name}: {detail})"
-    return f" ({safe_name})"
+def _api_error_name(body: Optional[Dict]) -> Optional[str]:
+    name = body.get("error") if body else None
+    if isinstance(name, str) and name.isascii() and len(name) <= MAX_ERROR_NAME_CHARS:
+        return _SAFE_XRPC_ERRORS.get(name.lower())
+    return None
 
 
 # Login failures are the most common thing a first-time user hits, and the raw
@@ -1919,8 +1852,7 @@ def bsky_login_session(pds_url: str, handle: str, password: str) -> Dict:
         operation="waiting for createSession response headers",
         json={"identifier": handle, "password": password},
     ) as resp:
-        # Surface what the PDS actually said. Without this an expired app
-        # password and an account needing a 2FA code look identical.
+        # Only recognised codes select local login hints.
         _raise_for_xrpc(resp, "createSession", label="Login", hints=LOGIN_ERROR_HINTS)
         data = _json_object(resp, "createSession")
     access_token, did = data.get("accessJwt"), data.get("did")
@@ -1958,12 +1890,7 @@ def bsky_logout_session(pds_url: str, refresh_token: str) -> None:
         ) as resp:
             _raise_for_xrpc(resp, "deleteSession")
     except (requests.RequestException, ValueError) as exc:
-        # The request carries the refresh token in a header, and errors about
-        # header values (Requests' InvalidHeader, http.client's ValueError)
-        # quote them: only the server's own (already sanitized) explanation
-        # and transport errors are shown.
-        quotes_headers = isinstance(exc, (requests.exceptions.InvalidHeader, ValueError))
-        detail = type(exc).__name__ if quotes_headers else f"{type(exc).__name__}: {exc}"
+        detail = str(exc) if isinstance(exc, XrpcError) else type(exc).__name__
         _warn(f"warning: could not end the login session ({detail}); it will expire on its own.")
 
 
@@ -1991,9 +1918,9 @@ def _run_concurrently(
 
     Each task runs inside its own copy of the caller's context, so deadlines
     and labels set by the caller still apply, on at most `max_workers` daemon
-    threads (one per task by default). Every task is waited for, then the
-    first failure in task order is raised, so the error reported does not
-    depend on which task happened to fail first. Daemon threads (not a
+    threads (one per task by default). Post assembly cancels remaining
+    network waits and queued lookups on failure. After joining the workers,
+    report the first actual failure in input order. Daemon threads (not a
     ThreadPoolExecutor, whose exit hook joins its workers) keep Ctrl-C prompt:
     an interrupted wait leaves the tasks to their own deadlines and never
     delays exit.
@@ -2004,12 +1931,15 @@ def _run_concurrently(
         return [None if task is None else task() for task in tasks]
     results: List[Any] = [None] * len(tasks)
     failures: List[Optional[BaseException]] = [None] * len(tasks)
+    stop = _ASSEMBLY_STOP.get()
     contexts = {index: copy_context() for index in active}
     next_index = iter(active)
     index_lock = threading.Lock()
 
     def run() -> None:
         while True:
+            if max_workers is not None and stop is not None and stop.is_set():
+                return  # Leave queued lookups unstarted.
             with index_lock:
                 index = next(next_index, None)
             if index is None:
@@ -2018,18 +1948,32 @@ def _run_concurrently(
                 results[index] = contexts[index].run(tasks[index])
             except BaseException as exc:  # re-raised in the caller's thread
                 failures[index] = exc
+                if stop is not None:
+                    stop.set()
 
     workers = len(active) if max_workers is None else max(1, min(max_workers, len(active)))
     threads = []
-    for number in range(workers):
-        thread = threading.Thread(target=run, name=f"bsky-task-{number}", daemon=True)
-        thread.start()
-        threads.append(thread)
-    for thread in threads:
-        thread.join()
+    # Hold the queue closed until every thread has started. If startup fails,
+    # even a thread launched just before an interrupt will see an empty queue.
+    try:
+        with index_lock:
+            try:
+                for number in range(workers):
+                    thread = threading.Thread(target=run, name=f"bsky-task-{number}", daemon=True)
+                    thread.start()
+                    threads.append(thread)
+            except BaseException:
+                next_index = iter(())
+                if stop is not None:
+                    stop.set()
+                raise
+    finally:
+        for thread in threads:
+            thread.join()
     for failure in failures:
-        if failure is not None:
+        if failure is not None and (stop is None or not isinstance(failure, _AssemblyCancelled)):
             raise failure
+    _check_assembly()
     return results
 
 
@@ -2166,7 +2110,11 @@ def _scan_urls(
         url_like.append((byte_offsets[match.start(1)], byte_offsets[match.end(1)]))
         if _has_wordlike_boundary(text, match.start(1) - 1, -1, "/"):
             continue
+        # Apostrophes can be part of a path or query. Only remove a closing
+        # single quote when the whole URL was quoted in prose.
         url = _trim_url_match(match.group(1))
+        if match.start(1) and text[match.start(1) - 1] == "'" and url.endswith("'"):
+            url = _trim_url_match(url[:-1])
         try:
             _parse_url(url)
         except ValueError:
@@ -2320,10 +2268,11 @@ def _reserve_span(span: Dict, occupied: List[tuple[int, int]]) -> bool:
 
 
 def _resolve_handle_pooled(pds_url: str, handle: str) -> Optional[str]:
+    _check_assembly()
     pool = _API_SESSION_POOL.get()
     if pool is None:
         return _resolve_handle(pds_url, handle)
-    return pool.resolve_handle(pds_url, handle, lambda pds, h: _resolve_handle(pds, h))
+    return pool.resolve_handle(pds_url, handle, _resolve_handle)
 
 
 def _resolve_handles(pds_url: str, handles: List[str]) -> Dict[str, Optional[str]]:
@@ -2410,10 +2359,10 @@ def _validate_at_identifier(identifier: str) -> None:
     raise ValueError("AT URI authority must be a normalized DID or handle")
 
 
-def _truncate_for_error(text: str, limit: int = MAX_ERROR_DETAIL_CHARS) -> str:
-    if len(text) <= limit:
+def _truncate_for_error(text: str) -> str:
+    if len(text) <= MAX_ERROR_DETAIL_CHARS:
         return text
-    return _grapheme_safe_prefix(text, limit) + "…"
+    return _grapheme_safe_prefix(text, MAX_ERROR_DETAIL_CHARS) + "…"
 
 
 def _at_uri_for_error(uri: str) -> str:
@@ -2597,10 +2546,10 @@ def _validated_record_response(data: Dict, requested: Dict, context: str) -> Dic
     the canonical spelling of a URI, so the strings match exactly or the
     answer names another record.
     """
-    if not isinstance(data.get("uri"), str) or not isinstance(data.get("cid"), str):
-        raise ValueError(f"{context} response is missing uri or cid")
     try:
         ref = record_ref(data)
+    except _MissingRecordFields as exc:
+        raise ValueError(f"{context} response is missing uri or cid") from exc
     except ValueError as exc:
         raise ValueError(
             f"{context} response contains an invalid record reference"
@@ -2633,19 +2582,36 @@ def _get_record_by_parts(
     if pool is None:
         return _fetch_record_uncached(record_service_url, requested)
     canonical_uri = f"at://{requested['repo']}/{requested['collection']}/{requested['rkey']}"
-    return pool.get_record(
-        record_service_url,
-        canonical_uri,
-        lambda svc, _u: _fetch_record_uncached(svc, requested),
-    )
+
+    def fetch(svc: str, _uri: str) -> Dict:
+        record = _fetch_record_uncached(svc, requested)
+        if _ASSEMBLY_STOP.get() is None:
+            return record
+        # Assembly needs only references and the parent post's reply root.
+        # Recovery separately fetches and compares the complete stored record.
+        result = {"uri": record["uri"], "cid": record["cid"]}
+        value = record.get("value")
+        if isinstance(value, dict):
+            brief: Dict[str, Any] = {}
+            if value.get("$type") == "app.bsky.feed.post":
+                brief["$type"] = "app.bsky.feed.post"
+            reply = value.get("reply")
+            if reply is not None:
+                root = reply.get("root") if isinstance(reply, dict) else None
+                brief["reply"] = {}
+                if isinstance(root, dict):
+                    brief["reply"]["root"] = {
+                        k: root[k] for k in ("uri", "cid") if isinstance(root.get(k), str)
+                    }
+            result["value"] = brief
+        return result
+
+    return pool.get_record(record_service_url, canonical_uri, fetch)
 
 
 def get_record(record_service_url: str, uri: str) -> Dict:
     requested = _require_did_at_uri(uri, "getRecord target")
     return _get_record_by_parts(record_service_url, requested)
-
-
-_DEFAULT_GET_RECORD = get_record
 
 
 def _base32_cid(raw_cid: bytes) -> str:
@@ -2677,11 +2643,15 @@ def _checked_record_cid(cid: str) -> str:
     return cid
 
 
+class _MissingRecordFields(ValueError):
+    pass
+
+
 def record_ref(record: Dict) -> Dict:
     uri = record.get("uri")
     cid = record.get("cid")
     if not isinstance(uri, str) or not isinstance(cid, str):
-        raise ValueError("Record is missing uri or cid")
+        raise _MissingRecordFields("Record is missing uri or cid")
     _require_did_at_uri(uri, "Record URI")
     return {"uri": uri, "cid": _checked_record_cid(cid)}
 
@@ -2721,17 +2691,11 @@ def _reply_root_ref(record_service_url: str, parent_reply: Dict) -> Dict:
 
 
 def get_reply_refs(record_service_url: str, parent_uri: str) -> Dict:
-    parts = _require_post_collection(parse_uri(parent_uri), "Reply parent")
-    if get_record is _DEFAULT_GET_RECORD:
-        if not parent_uri.startswith("at://") or not _is_did(parts["repo"]):
-            raise ValueError(
-                "getRecord target is not an at:// URI that names its repository by DID"
-            )
-        parent = _get_record_by_parts(record_service_url, parts)
-        parent_ref = {"uri": parent["uri"], "cid": parent["cid"]}
-    else:
-        parent = get_record(record_service_url, parent_uri)
-        parent_ref = record_ref(parent)
+    parts = _require_post_collection(
+        _require_did_at_uri(parent_uri, "getRecord target"), "Reply parent"
+    )
+    parent = _get_record_by_parts(record_service_url, parts)
+    parent_ref = {"uri": parent["uri"], "cid": parent["cid"]}
     value = _require_post_record(parent, "Reply parent")
     parent_reply = value.get("reply")
     if parent_reply is None:
@@ -2747,7 +2711,7 @@ def get_reply_refs(record_service_url: str, parent_uri: str) -> Dict:
 
 # Single source of truth for functions running both in-process and inside the
 # resource-bounded worker subprocess (no inspect.getsource disk reads).
-_IMAGE_WORKER_FUNCTIONS_SOURCE = r'''
+_IMAGE_PREFLIGHT_SOURCE = r'''
 def _validate_image_dimensions(width: int, height: int) -> None:
     if width <= 0 or height <= 0:
         raise ValueError(f"Image has invalid dimensions: {width}x{height}")
@@ -2887,8 +2851,9 @@ def _preflight_image(img_bytes: bytes) -> str:
         _preflight_webp_dimensions(img_bytes)
         return "WEBP"
     raise ValueError("Unsupported or invalid image format; expected JPEG, PNG, GIF, or WebP")
+'''
 
-
+_IMAGE_DECODER_SOURCE = r'''
 def _inspect_image_decoded(
     img_bytes: bytes,
     *,
@@ -2964,6 +2929,11 @@ def _worker_error_text(exc: Exception) -> str:
 
 def _image_worker_main() -> None:
     try:
+        if sys.argv[5:] == ["remote"]:
+            # Inspect the actual imported decoder before opening remote data.
+            import PIL
+            if getattr(PIL, "__version__", None) != REMOTE_PILLOW_VERSION:
+                raise ValueError("Remote thumbnails require Pillow " + REMOTE_PILLOW_VERSION)
         results: List[Dict[str, Any]] = []
         index = 0
         for img_bytes in _read_image_batch(sys.stdin.buffer):
@@ -2987,8 +2957,6 @@ def _image_worker_main() -> None:
     sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=True).encode("ascii"))
 '''
 
-_PREFLIGHTED_FORMATS: Optional[List[str]] = None
-
 
 def _compact_worker_source(source: str) -> str:
     """Strip blank and comment-only lines so -c argv stays compact on Windows."""
@@ -2996,17 +2964,6 @@ def _compact_worker_source(source: str) -> str:
         line for line in source.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     )
-
-
-# Each image in a worker batch is framed by a 4-byte big-endian length.
-def _encode_image_batch(images: List[bytes]) -> bytes:
-    if len(images) == 1:
-        image = images[0]
-        return len(image).to_bytes(4, "big") + image
-    parts: List[bytes] = []
-    for image in images:
-        parts += (len(image).to_bytes(4, "big"), image)
-    return b"".join(parts)
 
 
 # Installs soft+hard rlimits (never loosening inherited limits) before imports.
@@ -3048,111 +3005,43 @@ sys.path[:] = json.loads(sys.argv[4])
 _IMAGE_WORKER_CONSTANTS = (
     "MAX_IMAGE_SIZE_BYTES", "MAX_IMAGE_PIXELS", "MAX_IMAGE_DIMENSION",
     "MAX_IMAGE_FRAMES", "MAX_IMAGE_DECODED_PIXELS", "MAX_IMAGES_PER_POST",
-    "IMAGE_FORMAT_MIMETYPES", "IMAGE_FORMAT_PLUGINS",
+    "IMAGE_FORMAT_MIMETYPES", "IMAGE_FORMAT_PLUGINS", "REMOTE_PILLOW_VERSION",
 )
 
-_IMAGE_WORKER_FUNCTION_NAMES = (
-    "_validate_image_dimensions",
-    "_preflight_webp_dimensions",
-    "_preflight_png",
-    "_gif_image_count_exceeds",
-    "_preflight_image",
-    "_inspect_image_decoded",
-    "_read_image_batch",
-    "_worker_error_text",
-    "_image_worker_main",
-)
 
-_IMAGE_WORKER_LOAD_LOCK = threading.Lock()
-_IMAGE_WORKER_LOADED = False
-_LOADED_WORKER_FUNCTIONS: Dict[str, Callable[..., Any]] = {}
-_LAZY_WORKER_STUBS: Dict[str, Callable[..., Any]] = {}
-_IMAGE_WORKER_PRELUDE = ""
-_WORKER_BODY_PREFIX = ""
-_WORKER_BODY_SUFFIX = ""
-_DEFAULT_WORKER_PROGRAM_SOURCE = ""
-
-
-def _ensure_image_worker_loaded() -> None:
-    """Compile image preflight/worker helpers on first image or worker use."""
-    global _IMAGE_WORKER_LOADED, _IMAGE_WORKER_PRELUDE
-    global _WORKER_BODY_PREFIX, _WORKER_BODY_SUFFIX, _DEFAULT_WORKER_PROGRAM_SOURCE
-    if _IMAGE_WORKER_LOADED:
-        return
-    with _IMAGE_WORKER_LOAD_LOCK:
-        if _IMAGE_WORKER_LOADED:
-            return
-        namespace: Dict[str, Any] = {}
-        exec(
-            compile(
-                "from __future__ import annotations\n" + _IMAGE_WORKER_FUNCTIONS_SOURCE,
-                "<bsky-image-worker>",
-                "exec",
-            ),
-            globals(),
-            namespace,
-        )
-        for name, fn in namespace.items():
-            _LOADED_WORKER_FUNCTIONS[name] = fn
-            if globals().get(name) is _LAZY_WORKER_STUBS.get(name):
-                globals()[name] = fn
-        compact_functions = _compact_worker_source(_IMAGE_WORKER_FUNCTIONS_SOURCE)
-        _IMAGE_WORKER_PRELUDE = _compact_worker_source(
-            "from __future__ import annotations\n"
-            + _IMAGE_WORKER_LIMITS
-            + _IMAGE_WORKER_PRELUDE_MAIN
-        ) + "\n"
-        _WORKER_BODY_PREFIX = "\n".join([
-            "import importlib, io, json, struct, sys, warnings",
-            *[f"{name} = {globals()[name]!r}" for name in _IMAGE_WORKER_CONSTANTS],
-        ]) + "\n"
-        _WORKER_BODY_SUFFIX = "\n" + compact_functions + "\n_image_worker_main()\n"
-        _DEFAULT_WORKER_PROGRAM_SOURCE = (
-            f"{_IMAGE_WORKER_PRELUDE}{_WORKER_BODY_PREFIX}"
-            f"_PREFLIGHTED_FORMATS = None{_WORKER_BODY_SUFFIX}"
-        )
-        _IMAGE_WORKER_LOADED = True
-
-
-def _make_lazy_worker_fn(name: str) -> Callable[..., Any]:
-    def stub(*args: Any, **kwargs: Any) -> Any:
-        _ensure_image_worker_loaded()
-        current = globals()[name]
-        target = _LOADED_WORKER_FUNCTIONS[name] if current is stub else current
-        return target(*args, **kwargs)
-
-    stub.__name__ = name
-    return stub
-
-
-for _worker_fn_name in _IMAGE_WORKER_FUNCTION_NAMES:
-    _stub = _make_lazy_worker_fn(_worker_fn_name)
-    _LAZY_WORKER_STUBS[_worker_fn_name] = _stub
-    globals()[_worker_fn_name] = _stub
-del _worker_fn_name, _stub
+@lru_cache(maxsize=1)
+def _image_preflight() -> tuple[Callable[[bytes], str], Callable[[int, int], None]]:
+    """Load only the shared header checks into a private namespace."""
+    scope = {name: globals()[name] for name in _IMAGE_WORKER_CONSTANTS}
+    scope["struct"] = struct
+    exec(compile(_IMAGE_PREFLIGHT_SOURCE, "<image-preflight>", "exec"), scope)
+    return scope["_preflight_image"], scope["_validate_image_dimensions"]
 
 
 def _image_worker_body(preflighted_formats: Optional[List[str]] = None) -> str:
-    """Source of the worker's own code, without the limits prelude."""
-    _ensure_image_worker_loaded()
-    return f"{_WORKER_BODY_PREFIX}_PREFLIGHTED_FORMATS = {preflighted_formats!r}{_WORKER_BODY_SUFFIX}"
+    """Build the isolated decoder with the batch's preflight results."""
+    return "\n".join([
+        "import importlib, io, json, struct, sys, warnings",
+        *[f"{name} = {globals()[name]!r}" for name in _IMAGE_WORKER_CONSTANTS],
+        f"_PREFLIGHTED_FORMATS = {preflighted_formats!r}",
+        _compact_worker_source(_IMAGE_PREFLIGHT_SOURCE + _IMAGE_DECODER_SOURCE),
+        "_image_worker_main()\n",
+    ])
 
 
 def _image_worker_program(body: Optional[str] = None) -> str:
-    """The worker's -c program: install the limits, then run `body`."""
-    _ensure_image_worker_loaded()
-    if body is None:
-        return _DEFAULT_WORKER_PROGRAM_SOURCE
-    return _IMAGE_WORKER_PRELUDE + body
-
-
-_DEFAULT_IMAGE_WORKER_PROGRAM = _image_worker_program
+    """Install limits before importing any decoder dependencies."""
+    prelude = _compact_worker_source(
+        "from __future__ import annotations\n" + _IMAGE_WORKER_LIMITS + _IMAGE_WORKER_PRELUDE_MAIN
+    )
+    return prelude + "\n" + (_image_worker_body() if body is None else body)
 
 
 def _validated_worker_image(info: Any) -> Dict[str, Any]:
     if not isinstance(info, dict) or type(info.get("width")) is not int or type(info.get("height")) is not int:
         raise ValueError("Image decoder returned invalid dimensions")
-    _validate_image_dimensions(info["width"], info["height"])
+    _, validate_dimensions = _image_preflight()
+    validate_dimensions(info["width"], info["height"])
     if info.get("mimetype") not in IMAGE_FORMAT_MIMETYPES.values():
         raise ValueError("Image decoder returned an invalid MIME type")
     return info
@@ -3162,13 +3051,7 @@ def _worker_reported_error(text: str) -> str:
     return _terminal_safe(text[:MAX_WORKER_ERROR_CHARS])
 
 
-_STDLIB_PATH_CWD = Path.cwd
-_STDLIB_PATH_RESOLVE = Path.resolve
-_WORKER_IMPORT_PATHS_CACHE_LOCK = threading.Lock()
-_WORKER_IMPORT_PATHS_CACHE: Optional[tuple[tuple[str, str, tuple[str, ...]], List[str]]] = None
-
-
-def _compute_worker_import_paths() -> List[str]:
+def _worker_import_paths() -> List[str]:
     excluded: set[Path] = set()
     try:
         working_directory: Optional[Path] = Path.cwd().resolve()
@@ -3199,31 +3082,44 @@ def _compute_worker_import_paths() -> List[str]:
     return paths
 
 
-def _worker_import_paths() -> List[str]:
-    global _WORKER_IMPORT_PATHS_CACHE
-    if Path.cwd is not _STDLIB_PATH_CWD or Path.resolve is not _STDLIB_PATH_RESOLVE:
-        return _compute_worker_import_paths()
-    try:
-        script_file = globals().get("__file__")
-        key = (
-            os.getcwd(),
-            script_file if isinstance(script_file, str) else "",
-            tuple(sys.path),
-        )
-    except OSError:
-        return _compute_worker_import_paths()
-    with _WORKER_IMPORT_PATHS_CACHE_LOCK:
-        cached = _WORKER_IMPORT_PATHS_CACHE
-        if cached is not None and cached[0] == key:
-            return list(cached[1])
-    computed = _compute_worker_import_paths()
-    with _WORKER_IMPORT_PATHS_CACHE_LOCK:
-        _WORKER_IMPORT_PATHS_CACHE = (key, computed)
-    return list(computed)
+def _wait_for_image_worker(proc: Any, budget: float) -> int:
+    """Wake on Linux process exit without Popen.wait's polling backoff."""
+    deadline = time.monotonic() + budget
+    stop = _ASSEMBLY_STOP.get()
+    if hasattr(os, "pidfd_open") and getattr(proc, "pid", None) is not None:
+        import select
+
+        try:
+            fd = os.pidfd_open(proc.pid)
+            try:
+                poller = select.poll()
+                poller.register(fd, select.POLLIN)
+                while True:
+                    _check_assembly()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if stop is not None:
+                        remaining = min(remaining, _ASSEMBLY_WAIT_SLICE)
+                    if poller.poll(math.ceil(remaining * 1000)):
+                        break
+            finally:
+                os.close(fd)
+        except OSError:
+            pass  # Older kernels and restricted environments may deny pidfds.
+    if stop is not None:
+        import subprocess
+
+        while deadline - time.monotonic() > _ASSEMBLY_WAIT_SLICE:
+            _check_assembly()
+            try:
+                return proc.wait(timeout=_ASSEMBLY_WAIT_SLICE)
+            except subprocess.TimeoutExpired:
+                continue
+    return proc.wait(timeout=max(0.0, deadline - time.monotonic()))
 
 
 def _stream_images_to_worker_process(
-    subprocess_mod: Any,
     command: List[str],
     images: List[bytes],
     *,
@@ -3233,11 +3129,14 @@ def _stream_images_to_worker_process(
     budget: float,
 ) -> int:
     """Stream framed images directly into the worker's stdin without an 8 MB copy."""
-    with subprocess_mod.Popen(
+    import subprocess
+
+    _check_assembly()
+    with subprocess.Popen(
         command,
-        stdin=subprocess_mod.PIPE,
+        stdin=subprocess.PIPE,
         stdout=reply,
-        stderr=subprocess_mod.DEVNULL,
+        stderr=subprocess.DEVNULL,
         env=environment,
         cwd=worker_dir,
     ) as proc:
@@ -3267,8 +3166,8 @@ def _stream_images_to_worker_process(
                 started_feeder = True
             except RuntimeError as exc:
                 raise ValueError("Could not start bounded image validation") from exc
-            returncode = proc.wait(timeout=budget)
-        except subprocess_mod.TimeoutExpired as exc:
+            returncode = _wait_for_image_worker(proc, budget)
+        except subprocess.TimeoutExpired as exc:
             proc.kill()
             proc.wait()
             if started_feeder:
@@ -3288,6 +3187,7 @@ def _inspect_images_in_worker(
     images: List[bytes],
     *,
     preflighted_formats: Optional[List[str]] = None,
+    remote: bool = False,
 ) -> List[Dict[str, Any]]:
     """Decode a whole batch in one bounded process."""
     if not images:
@@ -3296,16 +3196,15 @@ def _inspect_images_in_worker(
         raise ValueError(f"At most {MAX_IMAGES_PER_POST} images per post.")
     budget = MAX_IMAGE_WORKER_STARTUP_SECONDS + MAX_IMAGE_DECODE_SECONDS * len(images)
     import_paths = _worker_import_paths()
-    if preflighted_formats is not None and _image_worker_program is _DEFAULT_IMAGE_WORKER_PROGRAM:
-        worker_program = _image_worker_program(_image_worker_body(preflighted_formats))
-    else:
-        worker_program = _image_worker_program()
+    worker_program = _image_worker_program(_image_worker_body(preflighted_formats))
     command = [
         sys.executable, "-I", "-S", "-B", "-c", worker_program,
         str(MAX_IMAGE_WORKER_MEMORY_BYTES),
         str(max(1, math.ceil(budget))), str(MAX_IMAGE_WORKER_REPLY_BYTES),
         json.dumps(import_paths),
     ]
+    if remote:
+        command.append("remote")
     # The child needs Python's installation settings, not posting credentials
     # or the parent process's other application secrets.
     environment = {
@@ -3317,34 +3216,14 @@ def _inspect_images_in_worker(
     # stderr is discarded rather than accumulating native decoder diagnostics,
     # and an empty private working directory keeps the worker out of the
     # caller's current directory.
-    import subprocess
-
     with tempfile.TemporaryDirectory() as worker_dir, tempfile.TemporaryFile() as reply:
-        if getattr(subprocess.run, "__module__", None) == "subprocess":
-            try:
-                returncode = _stream_images_to_worker_process(
-                    subprocess,
-                    command,
-                    images,
-                    reply=reply,
-                    environment=environment,
-                    worker_dir=worker_dir,
-                    budget=budget,
-                )
-            except OSError as exc:
-                raise ValueError("Could not start bounded image validation") from exc
-        else:
-            try:
-                completed = subprocess.run(
-                    command, input=_encode_image_batch(images), stdout=reply,
-                    stderr=subprocess.DEVNULL, env=environment, cwd=worker_dir,
-                    timeout=budget, check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise ValueError("Image validation exceeded its time limit") from exc
-            except OSError as exc:
-                raise ValueError("Could not start bounded image validation") from exc
-            returncode = completed.returncode
+        try:
+            returncode = _stream_images_to_worker_process(
+                command, images, reply=reply, environment=environment,
+                worker_dir=worker_dir, budget=budget,
+            )
+        except OSError as exc:
+            raise ValueError("Could not start bounded image validation") from exc
         if returncode != 0:
             raise ValueError("Image decoder failed or exceeded its resource limits")
         reply.seek(0)
@@ -3370,21 +3249,22 @@ def _inspect_images_in_worker(
     return validated
 
 
-def inspect_images(images: List[tuple[bytes, str]]) -> List[Dict[str, Any]]:
+def inspect_images(images: List[tuple[bytes, str]], *, remote: bool = False) -> List[Dict[str, Any]]:
     """Validate (bytes, source) pairs; the sources only label errors."""
     if not images:
         return []
+    preflight, _ = _image_preflight()
     preflighted_formats: List[str] = []
     for img_bytes, source in images:
         try:
             # This check runs before even starting a native decoder process.
-            preflighted_formats.append(_preflight_image(img_bytes))
+            preflighted_formats.append(preflight(img_bytes))
         except ValueError as exc:
             raise ValueError(f"Invalid image {source!r}: {exc}") from exc
     try:
         results = _inspect_images_in_worker(
             [img_bytes for img_bytes, _ in images],
-            preflighted_formats=preflighted_formats,
+            preflighted_formats=preflighted_formats, remote=remote,
         )
     except (OSError, ValueError) as exc:
         noun = "image" if len(images) == 1 else "images"
@@ -3398,8 +3278,8 @@ def inspect_images(images: List[tuple[bytes, str]]) -> List[Dict[str, Any]]:
     return infos
 
 
-def inspect_image(img_bytes: bytes, source: str) -> Dict[str, Any]:
-    return inspect_images([(img_bytes, source)])[0]
+def inspect_image(img_bytes: bytes, source: str, *, remote: bool = False) -> Dict[str, Any]:
+    return inspect_images([(img_bytes, source)], remote=remote)[0]
 
 
 def _upload_timeout(size: int) -> float:
@@ -3420,6 +3300,7 @@ def upload_file(
     each then gets the budget for that total, since it may only receive a
     share of the bandwidth.
     """
+    _check_assembly()
     # The mimetype is always the one Pillow decoded from the bytes themselves.
     # Guessing it from a filename or URL extension would let a remote page pick
     # the Content-Type of a blob we vouch for, so no such fallback exists.
@@ -3545,32 +3426,67 @@ def prepare_images(
     image_paths: List[str],
     alt_texts: Optional[List[str]] = None,
 ) -> List[PreparedImage]:
-    """Read and validate every image locally, in one bounded worker.
+    """Read and validate every image locally, in one bounded worker."""
+    _validate_image_inputs(image_paths, alt_texts)
+    return _prepare_validated_images(image_paths, alt_texts)
 
-    main() runs this before logging in, so a missing or malformed file fails
-    before any network request is made or any blob is written.
-    """
-    if len(image_paths) > MAX_IMAGES_PER_POST:
-        raise ValueError(f"At most {MAX_IMAGES_PER_POST} images per post.")
-    if any(not isinstance(path, str) or not path.strip() for path in image_paths):
-        raise ValueError("--image was given an empty value.")
-    if alt_texts:
-        if len(alt_texts) != len(image_paths):
-            raise ValueError("--alt-text count must match --image count.")
-        for alt_text in alt_texts:
-            _require_valid_utf8(alt_text, "Alt text")
-            if len(alt_text) > MAX_ALT_TEXT_CHARS:
-                raise ValueError(
-                    f"Alt text exceeds the {MAX_ALT_TEXT_CHARS:,}-character limit "
-                    f"(got {len(alt_text):,} characters)."
-                )
-    images = [(_read_image_file(Path(path)), path) for path in image_paths]
-    infos = inspect_images(images)
-    alts = list(alt_texts) if alt_texts else [""] * len(images)
+
+def _prepare_validated_images(
+    image_paths: List[str], alt_texts: Optional[List[str]],
+) -> List[PreparedImage]:
+    snapshots = ((_read_image_file(Path(path)), path) for path in image_paths)
+    return _inspect_snapshots(snapshots, alt_texts)
+
+
+def _inspect_snapshots(
+    snapshots: Iterator[tuple[bytes, str]], alt_texts: Optional[List[str]],
+) -> List[PreparedImage]:
+    # Snapshot every path, even if repeated. Only identical bytes can share
+    # validation. Keep the first source name for diagnostics.
+    indices: Dict[bytes, int] = {}
+    unique = []
+    order = []
+    for data, path in snapshots:
+        index = indices.setdefault(data, len(unique))
+        if index == len(unique):
+            unique.append((data, path))
+        order.append(index)
+        del data  # Release duplicate snapshots before decoding.
+    infos = inspect_images(unique)
     return [
-        (img_bytes, info, alt)
-        for (img_bytes, _), info, alt in zip(images, infos, alts, strict=True)
+        (unique[index][0], infos[index].copy(), alt_texts[pos] if alt_texts else "")
+        for pos, index in enumerate(order)
     ]
+
+
+def _check_prepared_images(args: argparse.Namespace) -> List[PreparedImage]:
+    """Verify caller-owned bytes before login without reopening the source files."""
+    supplied = args.prepared_images
+    if not isinstance(supplied, (list, tuple)) or not args.image or len(supplied) != len(args.image):
+        raise ValueError("Prepared image count must match --image count.")
+    snapshots = []
+    metadata = []
+    descriptions = []
+    for path, entry in zip(args.image, supplied, strict=True):
+        if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+            raise ValueError("Invalid prepared image entry.")
+        data, info, alt = entry
+        if not isinstance(data, bytes) or not 0 < len(data) <= MAX_IMAGE_SIZE_BYTES:
+            raise ValueError(f"Prepared image must contain 1 to {MAX_IMAGE_SIZE_BYTES:,} bytes.")
+        if not isinstance(alt, str):
+            raise ValueError("Prepared image alt text must be a string.")
+        snapshots.append((data, path))
+        metadata.append(_validated_worker_image(info).copy())
+        descriptions.append(alt)
+    if getattr(args, "alt_text", None):
+        if descriptions != list(args.alt_text):
+            raise ValueError("Prepared image descriptions do not match --alt-text.")
+    else:
+        _validate_alt_texts(descriptions, getattr(args, "original_link_in_alt", False))
+    verified = _inspect_snapshots(iter(snapshots), descriptions)
+    if metadata != [info for _, info, _ in verified]:
+        raise ValueError("Prepared image metadata does not match the image bytes.")
+    return verified
 
 
 def upload_images(
@@ -3580,24 +3496,27 @@ def upload_images(
 ) -> Dict:
     # Uploaded concurrently, in input order. Blobs left unreferenced by a
     # failure are garbage collected by the PDS.
-    total_bytes = sum(len(img_bytes) for img_bytes, _, _ in prepared)
+    keys = [(data, info["mimetype"]) for data, info, _ in prepared]
+    unique = dict.fromkeys(keys)
+    total_bytes = sum(len(data) for data, _ in unique)
     blobs = _run_concurrently([
-        lambda img_bytes=img_bytes, mimetype=image_info["mimetype"]: upload_file(
+        lambda img_bytes=img_bytes, mimetype=mimetype: upload_file(
             pds_url,
             access_token,
             img_bytes,
             mimetype,
-            concurrent_bytes=total_bytes if len(prepared) > 1 else None,
+            concurrent_bytes=total_bytes if len(unique) > 1 else None,
         )
-        for img_bytes, image_info, _ in prepared
+        for img_bytes, mimetype in unique
     ])
+    uploaded = dict(zip(unique, blobs, strict=True))
     images = [
         {
             "alt": alt,
-            "image": blob,
+            "image": _clone_json_value(uploaded[key]),
             "aspectRatio": {"width": image_info["width"], "height": image_info["height"]},
         }
-        for blob, (_, image_info, alt) in zip(blobs, prepared)
+        for key, (_, image_info, alt) in zip(keys, prepared, strict=True)
     ]
     return {"$type": "app.bsky.embed.images", "images": images}
 
@@ -3638,47 +3557,6 @@ def _trim_card_text(value: Any, limit: int) -> str:
 CARD_META_KEYS = ("og:title", "og:description", "description", "og:image")
 
 
-# Pillow 13.0.0 fixes JPEG buffer overflows and APNG bomb bypasses reachable
-# when decoding untrusted remote og:image thumbnails (see requirements.txt).
-MIN_RECOMMENDED_PILLOW_VERSION = (13, 0, 0)
-_WARNED_OLD_PILLOW = False
-
-
-def _installed_pillow_version() -> Optional[str]:
-    import importlib.metadata
-
-    for dist_name in ("pillow", "Pillow"):
-        try:
-            return importlib.metadata.version(dist_name)
-        except importlib.metadata.PackageNotFoundError:
-            continue
-    return None
-
-
-def _pillow_version_is_current(version_str: Optional[str]) -> bool:
-    if not version_str:
-        return False
-    match = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", version_str)
-    if match is None:
-        return False
-    parts = (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
-    return parts >= MIN_RECOMMENDED_PILLOW_VERSION
-
-
-def _warn_if_old_pillow() -> None:
-    global _WARNED_OLD_PILLOW
-    if _WARNED_OLD_PILLOW:
-        return
-    version_str = _installed_pillow_version()
-    if version_str is not None and not _pillow_version_is_current(version_str):
-        _WARNED_OLD_PILLOW = True
-        min_ver = ".".join(map(str, MIN_RECOMMENDED_PILLOW_VERSION))
-        _warn(
-            f"warning: installed Pillow {version_str} is older than {min_ver}; "
-            "upgrade Pillow before decoding untrusted remote og:image thumbnails."
-        )
-
-
 def _attach_external_thumb(
     card: Dict[str, Any],
     pds_url: str,
@@ -3702,10 +3580,10 @@ def _attach_external_thumb(
         ):
             raise ValueError("Refusing an HTTP og:image on an HTTPS page")
         img_bytes, _, _ = _safe_download(img_url, MAX_EMBED_IMAGE_BYTES)
-        _warn_if_old_pillow()
         # The URL only labels errors, which reach stderr: redact it like every
         # other logged URL, since a query string can carry a signed token.
-        image_info = inspect_image(img_bytes, _url_for_log(img_url))
+        image_info = inspect_image(img_bytes, _url_for_log(img_url), remote=True)
+        _check_assembly()
         card["thumb"] = upload_file(
             pds_url,
             access_token,
@@ -3715,9 +3593,10 @@ def _attach_external_thumb(
     except (requests.RequestException, ValueError) as exc:
         # A failed thumbnail (download, validation, or a rejected or timed-out
         # upload) never aborts the post: the card goes without it.
+        detail = type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)
         _warn(
             f"warning: could not embed og:image {_url_for_log(img_url)!r} "
-            f"({type(exc).__name__}: {exc}); "
+            f"({detail}); "
             "posting the card without it."
         )
 
@@ -3781,7 +3660,7 @@ _SIMPLE_START_TAG = re.compile(
 # Start tags whose attributes no head parser needs (excludes <title>/<textarea>
 # so Python 3.14's RCDATA_CONTENT_ELEMENTS escapable mode runs unchanged).
 _FAST_SKIP_START_TAG = re.compile(
-    r"""<(?!(?:title|textarea)(?:[\t\n\r\f />]|$))([a-zA-Z][a-zA-Z0-9:-]*+)(?:\s++[a-zA-Z0-9_:-]++(?:\s*+=\s*+(?:'[^']*+'|"[^"]*+"|(?!['">\s=])[^>\s]*+(?=\s|>)))?+)*+\s*+(/?)>""",
+    r"""<(?!(?:title|textarea)(?:[\t\n\r\f />]|$))([a-zA-Z][a-zA-Z0-9:-]*+)(?=[\t\n\r\f />])(?:\s++[a-zA-Z0-9_:-]++(?:\s*+=\s*+(?:'[^']*+'|"[^"]*+"|(?!['">\s=])[^>\s]*+(?=\s|>)))?+)*+\s*+(/?)>""",
     re.IGNORECASE,
 )
 
@@ -3898,25 +3777,28 @@ class _HeadBoundaryParser(HTMLParser):
     def parse_starttag(self, i: int) -> int:
         if self._deadline is not None:
             self._check_deadline()
-        end = self.check_for_whole_start_tag(i)
-        length = (end if end >= 0 else len(self.rawdata)) - i
-        if length > MAX_PARSED_START_TAG_CHARS:
-            # A tag no real page writes: the head ends where it starts, so
-            # only what precedes it is used, never anything after.
-            self._stop()
-        if end > i:
-            fast = _FAST_SKIP_START_TAG.fullmatch(self.rawdata, i, end)
+        # Only known parser versions can use a simple match as the boundary.
+        # Otherwise ask the installed parser first and respect its exact end.
+        end = None if EXACT_START_TAG_SCAN else self.check_for_whole_start_tag(i)
+        limit = i + MAX_PARSED_START_TAG_CHARS
+        if (end is None or i < end <= limit) and not (
+            self.rawdata[i + 1:i + 5].lower() == "meta" and self._wants_meta_attrs()
+        ):
+            fast = (_FAST_SKIP_START_TAG.match(self.rawdata, i, limit) if end is None
+                    else _FAST_SKIP_START_TAG.fullmatch(self.rawdata, i, end))
             if fast is not None:
-                tag = fast.group(1).lower()
-                if tag != "meta" or not self._wants_meta_attrs():
-                    self.lasttag = tag
-                    if fast.group(2):
-                        self.handle_startendtag(tag, ())
-                    else:
-                        self.handle_starttag(tag, ())
-                        if tag in self.CDATA_CONTENT_ELEMENTS:
-                            self.set_cdata_mode(tag)
-                    return end
+                tag = self.lasttag = fast.group(1).lower()
+                if fast.group(2):
+                    self.handle_startendtag(tag, ())
+                else:
+                    self.handle_starttag(tag, ())
+                    if tag in self.CDATA_CONTENT_ELEMENTS:
+                        self.set_cdata_mode(tag)
+                return fast.end()
+        if end is None:
+            end = self.check_for_whole_start_tag(i)
+        if (end if end >= 0 else len(self.rawdata)) > limit:
+            self._stop()
         # html.parser's parse_starttag begins by asking the same question;
         # it gets this answer rather than a second scan of the tag.
         self._checked_start_tag = (i, end)
@@ -3940,7 +3822,7 @@ class _HeadBoundaryParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         if tag == "body":
             self._stop()
-        if tag in self.TEXT_ONLY_ELEMENTS:
+        if tag in self.TEXT_ONLY_ELEMENTS and tag not in self.CDATA_CONTENT_ELEMENTS:
             self.set_cdata_mode(tag)
 
     def handle_startendtag(self, tag: str, attrs: Any) -> None:
@@ -4052,15 +3934,8 @@ class _CardMetadataParser(_HeadBoundaryParser):
     Of a repeated attribute the first counts, as in browsers.
     """
 
-    def __init__(
-        self,
-        keys: tuple[str, ...],
-        *,
-        stop_when_card_complete: bool = False,
-    ) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self._wanted = frozenset(key.lower() for key in keys)
-        self._stop_when_card_complete = stop_when_card_complete
         self.by_property: Dict[str, str] = {}
         self.by_name: Dict[str, str] = {}
         self._title: Optional[List[str]] = None  # None until the first <title>
@@ -4072,16 +3947,9 @@ class _CardMetadataParser(_HeadBoundaryParser):
 
     def _check_complete(self) -> None:
         if (
-            self._stop_when_card_complete
-            and "og:title" in self.by_property
+            "og:title" in self.by_property
             and "og:description" in self.by_property
             and "og:image" in self.by_property
-        ):
-            self._stop()
-        if (
-            len(self.by_property) == len(self._wanted)
-            and self._title is not None
-            and (not self._in_title or self._title_chars >= MAX_RAW_TITLE_CHARS)
         ):
             self._stop()
 
@@ -4100,13 +3968,11 @@ class _CardMetadataParser(_HeadBoundaryParser):
             self._check_complete()
         elif tag == "title" and self._title is None:
             self._title = []  # <title/>: the page's title is empty
-            self._check_complete()
         super().handle_startendtag(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "title":
             self._in_title = False
-            self._check_complete()
         super().handle_endtag(tag)
 
     def handle_data(self, data: str) -> None:
@@ -4131,8 +3997,6 @@ class _CardMetadataParser(_HeadBoundaryParser):
         data = data[: MAX_RAW_TITLE_CHARS - self._title_chars]
         self._title.append(data)
         self._title_chars += len(data)
-        if self._title_chars >= MAX_RAW_TITLE_CHARS:
-            self._check_complete()
 
     def _read_meta(self, attrs: Any) -> None:
         content, prop, meta_name = _first_meta_attrs(
@@ -4143,7 +4007,7 @@ class _CardMetadataParser(_HeadBoundaryParser):
         for raw_key, found in ((prop, self.by_property), (meta_name, self.by_name)):
             if isinstance(raw_key, str):
                 key = raw_key.strip().lower()
-                if key in self._wanted and key not in found:
+                if key in CARD_META_KEYS and key not in found:
                     found[key] = content
 
     def title(self) -> str:
@@ -4158,16 +4022,11 @@ class _CardMetadataParser(_HeadBoundaryParser):
 
 def _card_metadata(
     head_text: str,
-    keys: tuple[str, ...] = (),
     *,
     deadline: Optional[float] = None,
-    stop_when_card_complete: bool = False,
 ) -> tuple[Dict[str, str], str]:
-    """The `keys` <meta> contents ("" if absent) and the <title> text of a head."""
-    keys = keys or CARD_META_KEYS
-    parser = _CardMetadataParser(
-        keys, stop_when_card_complete=stop_when_card_complete
-    )
+    """Extract link-card properties and the fallback title."""
+    parser = _CardMetadataParser()
     if deadline is not None:
         parser.set_deadline(deadline)
     try:
@@ -4176,8 +4035,8 @@ def _card_metadata(
     except _HeadBoundaryFound:
         pass  # a whole page was given: its head ends here
     meta = {
-        key: parser.by_property.get(key.lower()) or parser.by_name.get(key.lower(), "")
-        for key in keys
+        key: parser.by_property.get(key) or parser.by_name.get(key, "")
+        for key in CARD_META_KEYS
     }
     return meta, parser.title()
 
@@ -4250,37 +4109,13 @@ def _extract_meta_charset(attrs: Any) -> Optional[str]:
     return charset if charset and _non_wide_charset_codec(charset) is not None else None
 
 
-class _MetaCharsetParser(_HeadBoundaryParser):
-    """Find the first <meta> declaring a charset (fallback when _HeadPrefix wasn't used)."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.charset: Optional[str] = None
-
-    def _wants_meta_attrs(self) -> bool:
-        return True
-
-    def _on_meta(self, tag: str, attrs: Any) -> None:
-        if tag == "meta" and (charset := _extract_meta_charset(attrs)):
-            self.charset = charset
-            self._stop()
-
-    def handle_starttag(self, tag: str, attrs: Any) -> None:
-        self._on_meta(tag, attrs)
-        super().handle_starttag(tag, attrs)
-
-    def handle_startendtag(self, tag: str, attrs: Any) -> None:
-        self._on_meta(tag, attrs)
-        super().handle_startendtag(tag, attrs)
-
-
 def _meta_charset(prefix: bytes) -> Optional[str]:
-    parser = _MetaCharsetParser()
+    parser = _HeadOffsetParser()
     try:
         parser.feed(prefix.decode("latin-1"))
     except _HeadBoundaryFound:
         pass
-    return parser.charset
+    return parser.meta_charset
 
 
 class _HeadPrefix:
@@ -4477,13 +4312,27 @@ def _charset_detector() -> Any:
     return chardet
 
 
+def _likely_japanese(head: bytes, codec: codecs.CodecInfo) -> bool:
+    """Corroborate a weak Shift-JIS guess against the whole bounded head."""
+    if codec.name not in ("cp932", "shift_jis"):
+        return False
+    # Chardet 7 can score long repetitive Japanese text below 0.2. Require
+    # repeated full-width kana, with very few undecodable sequences. Single-
+    # byte half-width kana also occur by chance in Western encodings.
+    text = _decode_with(codec, head, "replace") or ""
+    required = max(8, text.count("\ufffd") * 100)
+    for index, _ in enumerate(re.finditer(r"[ぁ-ゖァ-ヺ]", text), 1):
+        if index >= required:
+            return True
+    return False
+
+
 def _decode_html_head(
-    head: bytes,
+    source: bytes | _HtmlHead,
     content_type: Optional[str],
-    *,
-    meta_charset: Any = _UNSET,
 ) -> str:
     """Decode a page head: BOM -> header -> <meta> -> UTF-8 -> XML/detector -> cp1252."""
+    head = source.data if isinstance(source, _HtmlHead) else source
     for mark, encoding in HTML_BYTE_ORDER_MARKS.items():
         if head.startswith(mark):
             return _decode_with(codecs.lookup(encoding), head, "replace") or ""
@@ -4496,7 +4345,7 @@ def _decode_html_head(
             return text
 
     prefix = head[:HTML_CHARSET_SNIFF_BYTES]
-    in_document = _meta_charset(prefix) if meta_charset is _UNSET else meta_charset
+    in_document = source.charset if isinstance(source, _HtmlHead) else _meta_charset(prefix)
     candidates: List[codecs.CodecInfo] = [] if header_codec is None else [header_codec]
     for codec in (_non_wide_charset_codec(in_document), codecs.lookup("utf-8")):
         if codec is not None and all(codec.name != seen.name for seen in candidates):
@@ -4531,9 +4380,13 @@ def _decode_html_head(
     # already the final fallback), so skip importing/running chardet on them.
     if not prefix.isascii():
         guess = _charset_detector().detect(prefix)
-        if guess["encoding"] and (guess.get("confidence") or 0) >= MIN_CHARSET_GUESS_CONFIDENCE:
+        if guess["encoding"]:
             guessed_codec = _html_charset_codec(guess["encoding"])
-            if guessed_codec is not None:
+            confidence = guess.get("confidence") or 0
+            if guessed_codec is not None and (
+                confidence >= MIN_CHARSET_GUESS_CONFIDENCE
+                or (confidence > 0 and _likely_japanese(head, guessed_codec))
+            ):
                 guessed_codecs_to_try.append(guessed_codec)
 
     guessed_codecs: List[codecs.CodecInfo] = []
@@ -4549,22 +4402,14 @@ def _decode_html_head(
 
 def _parse_embed_metadata(
     url: str,
-    head_bytes: bytes,
+    head: bytes | _HtmlHead,
     content_type: Optional[str],
-    *,
-    meta_charset: Any = _UNSET,
 ) -> tuple[Dict[str, Any], str]:
     """Decode and extract link-card metadata within MAX_EMBED_PARSE_SECONDS."""
     with _network_deadline(MAX_EMBED_PARSE_SECONDS, subject="Link card") as parse_deadline:
         def parse() -> tuple[Dict[str, Any], str]:
-            head_text = _decode_html_head(
-                head_bytes, content_type, meta_charset=meta_charset
-            )
-            meta, title = _card_metadata(
-                head_text,
-                deadline=parse_deadline,
-                stop_when_card_complete=True,
-            )
+            head_text = _decode_html_head(head, content_type)
+            meta, title = _card_metadata(head_text, deadline=parse_deadline)
             return _external_card_metadata(url, meta, title), meta["og:image"]
 
         return _run_before_download_deadline(
@@ -4574,11 +4419,24 @@ def _parse_embed_metadata(
         )
 
 
-def fetch_embed_url_card(pds_url: str, access_token: str, url: str) -> Dict:
+def fetch_embed_url_card(
+    pds_url: str, access_token: str, url: str, *, allow_http_preview: bool = False
+) -> Dict:
     _api_url(pds_url, "com.atproto.repo.uploadBlob")
     if not _is_bearer_token(access_token):
         raise ValueError("Invalid access token")
-    _parse_url(url)
+    parsed = _parse_url(url)
+    if parsed.query or parsed.fragment:
+        _warn("warning: --embed-url publishes the full URL including query and fragment.")
+    if parsed.scheme == "http" and not allow_http_preview:
+        # Check the original target without fetching any unauthenticated bytes.
+        with _network_deadline(10, subject="Checking link destination"):
+            _resolve_public_url(url)
+        _warn("warning: skipping the preview for a plain HTTP link.")
+        return {
+            "$type": "app.bsky.embed.external",
+            "external": {"uri": url, "title": "", "description": ""},
+        }
     token = _RESOLVED_ADDRESSES.set({})
     try:
         return _fetch_embed_url_card(pds_url, access_token, url)
@@ -4589,18 +4447,15 @@ def fetch_embed_url_card(pds_url: str, access_token: str, url: str) -> Dict:
 def _fetch_embed_url_card(pds_url: str, access_token: str, url: str) -> Dict:
     card: Dict[str, Any] = {"uri": url, "title": "", "description": ""}
     try:
-        meta_charset_box: List[Optional[str]] = []
-        head_bytes, final_url, content_type = _safe_download(
+        head, final_url, content_type = _safe_download(
             url,
             MAX_EMBED_HEAD_BYTES,
             allowed_content_types=EMBED_HTML_CONTENT_TYPES,
             html_head_only=True,
-            meta_charset_out=meta_charset_box,
         )
-        captured_charset = meta_charset_box[0] if meta_charset_box else _UNSET
-        card, image_url = _parse_embed_metadata(
-            url, head_bytes, content_type, meta_charset=captured_charset
-        )
+        card, image_url = _parse_embed_metadata(url, head, content_type)
+    except _DestinationRejected:
+        raise
     except (requests.RequestException, ValueError, RecursionError) as exc:
         _warn(
             f"warning: could not read {_url_for_log(url)!r} for the link card "
@@ -4618,14 +4473,9 @@ def _fetch_embed_url_card(pds_url: str, access_token: str, url: str) -> Dict:
 
 def get_embed_ref(record_service_url: str, ref_uri: str) -> Dict:
     record = get_record(record_service_url, ref_uri)
-    ref = (
-        {"uri": record["uri"], "cid": record["cid"]}
-        if get_record is _DEFAULT_GET_RECORD
-        else record_ref(record)
-    )
     return {
         "$type": "app.bsky.embed.record",
-        "record": ref,
+        "record": {"uri": record["uri"], "cid": record["cid"]},
     }
 
 
@@ -4634,21 +4484,19 @@ def _created_at_now() -> str:
 
 
 def _build_post_record(args: argparse.Namespace) -> Dict:
-    _validate_text_length(args.text)
-    _validate_language_args(args.lang)
     post: Dict = {
         "$type": "app.bsky.feed.post",
         "text": args.text,
         "createdAt": _created_at_now(),
     }
-    if args.lang:
+    if getattr(args, "lang", None):
         post["langs"] = args.lang
     # Mention resolution and the reply lookup are independent network work.
     facets, reply = _run_concurrently([
         (lambda: parse_facets(args.pds_url, args.text)) if args.text else None,
         (lambda: get_reply_refs(
             args.record_service_url, _did_addressed_uri(args.pds_url, args.reply_to)
-        )) if args.reply_to else None,
+        )) if getattr(args, "reply_to", None) else None,
     ])
     if facets:
         post["facets"] = facets
@@ -4657,22 +4505,20 @@ def _build_post_record(args: argparse.Namespace) -> Dict:
     return post
 
 
-def _build_embed(args: argparse.Namespace, access_token: str) -> Optional[Dict]:
-    if args.image and args.embed_url:
-        raise ValueError(
-            "Use only one media source: --image or --embed-url. "
-            "Either may be combined with --embed-ref."
-        )
+def _build_embed(
+    args: argparse.Namespace, access_token: str, prepared_images: Optional[List[PreparedImage]],
+) -> Optional[Dict]:
     media: Optional[Callable[[], Dict]] = None
-    if args.image:
-        prepared_images = getattr(args, "prepared_images", None)
-        if prepared_images is None:
-            prepared_images = prepare_images(args.image, getattr(args, "alt_text", None))
-        elif getattr(args, "_release_prepared_images", False):
-            args.prepared_images = None
+    if prepared_images is not None:
         media = lambda: upload_images(args.pds_url, access_token, prepared_images)  # noqa: E731
     elif args.embed_url:
-        media = lambda: fetch_embed_url_card(args.pds_url, access_token, args.embed_url)  # noqa: E731
+        def fetch_card() -> Dict:
+            return fetch_embed_url_card(
+                args.pds_url, access_token, args.embed_url,
+                allow_http_preview=getattr(args, "allow_http_preview", False),
+            )
+
+        media = fetch_card
 
     # The quoted record's lookup and the media (uploads or a link card) are
     # independent network work.
@@ -4692,9 +4538,6 @@ def _build_embed(args: argparse.Namespace, access_token: str) -> Optional[Dict]:
     return record_embed or media_embed
 
 
-_DEFAULT_BUILD_EMBED = _build_embed
-
-
 _MAX_TID_TIMESTAMP = (1 << 53) - 1
 
 
@@ -4712,7 +4555,7 @@ def _new_tid() -> str:
 
 
 class UnusableCreateResponse(ValueError):
-    """createRecord answered with success, but its body could not be accepted.
+    """createRecord returned a redirect or an unusable success response.
 
     The PDS may well have created the post, so this is settled like a timeout
     rather than reported as a definite failure.
@@ -4743,18 +4586,20 @@ def _create_post_record(
         headers={"Authorization": "Bearer " + access_token},
         json=dict(requested, record=post),
     ) as resp:
-        _raise_for_xrpc(resp, "createRecord", verbose=verbose)
         try:
+            # A redirect can follow a committed write. Never follow Location,
+            # but reconcile the original key just as for a malformed success.
+            _raise_for_xrpc(resp, "createRecord", verbose=verbose)
             data = _json_object(resp, "createRecord")
             # Only the validated {uri, cid} is kept and printed: the rest of
-            # the body is the server's, unchecked and of any depth.
+            # the response can contain unrelated server-supplied fields.
             return _validated_record_response(data, requested, "createRecord")
         except ValueError as exc:
             raise UnusableCreateResponse(str(exc)) from exc
 
 
-def _existing_post(pds_url: str, did: str, rkey: str) -> Optional[Dict]:
-    """Return {uri, cid} if the post with this record key exists, else None."""
+def _existing_post(pds_url: str, did: str, rkey: str, expected: Dict) -> Optional[Dict]:
+    """Return the matching record reference, or None only for a missing key."""
     requested = _post_record_key(did, rkey)
     with _open_api_response(
         "GET",
@@ -4770,7 +4615,15 @@ def _existing_post(pds_url: str, did: str, rkey: str) -> Optional[Dict]:
                 return None
             raise
         data = _json_object(resp, "getRecord")
-    return _validated_record_response(data, requested, "getRecord")
+    ref = _validated_record_response(data, requested, "getRecord")
+    value = data.get("value")
+    # Compare the whole record, including nested embeds and facets. Python
+    # equality alone conflates JSON true, 1 and 1.0. Only serialise values
+    # already equal to our bounded, shallow record.
+    if (value != expected
+            or json.dumps(value, sort_keys=True) != json.dumps(expected, sort_keys=True)):
+        raise ValueError(f"Cannot confirm publication: {ref['uri']} has missing or different content")
+    return ref
 
 
 # Raised by Requests before anything is sent, so the post cannot exist.
@@ -4805,76 +4658,54 @@ def _publish_post(
     post: Dict,
     *,
     verbose: bool,
-) -> Any:
-    """Create the post exactly once, even when the first attempt is ambiguous.
-
-    The record key is chosen here, so an uncertain first attempt can be
-    settled by looking the key up, and a retry with the same key can never
-    produce a second post: if the first attempt lands after all, one of the
-    two is rejected as a duplicate and the lookup finds the other.
-    """
+) -> Dict:
+    """Reconcile an uncertain create, retrying at most once with the same key."""
     rkey = _new_tid()
+    uncertain = False
     try:
-        return _create_post_record(pds_url, access_token, did, post, rkey, verbose=verbose)
-    except (requests.RequestException, UnusableCreateResponse) as exc:
-        if not _outcome_uncertain(exc):
-            raise
-        _warn(
-            f"warning: createRecord did not complete ({type(exc).__name__}); "
-            "checking whether the post was created."
-        )
-
-    def warn_post_may_exist() -> None:
-        # A new run picks a new record key, so re-running blindly could post
-        # twice. Name the record so the user can check it first.
-        _warn(
-            f"warning: the post may still have been created as "
-            f"at://{did}/app.bsky.feed.post/{rkey}; "
-            "check before posting again."
-        )
-
-    try:
-        existing = _existing_post(pds_url, did, rkey)
-        if existing is not None:
-            return existing
-        _warn("warning: the post was not created; retrying once with the same record key.")
-        try:
-            return _create_post_record(pds_url, access_token, did, post, rkey, verbose=verbose)
-        except (requests.RequestException, UnusableCreateResponse) as exc:
-            retry_error = exc
-        existing = _existing_post(pds_url, did, rkey)
-    except (requests.RequestException, ValueError):
-        warn_post_may_exist()
+        for attempt in range(2):
+            try:
+                return _create_post_record(pds_url, access_token, did, post, rkey, verbose=verbose)
+            except (requests.RequestException, UnusableCreateResponse) as exc:
+                if not uncertain and not _outcome_uncertain(exc):
+                    raise
+                # Even a definite rejection of the retry cannot settle the
+                # first attempt, which might still be in flight.
+                uncertain = True
+                _warn(
+                    f"warning: createRecord did not complete ({type(exc).__name__}); "
+                    "checking whether the post was created."
+                )
+                existing = _existing_post(pds_url, did, rkey, post)
+                if existing is not None:
+                    return existing
+                if attempt == 1:
+                    raise
+                _warn("warning: post not found yet; retrying once with the same record key.")
+    except (requests.RequestException, ValueError, KeyboardInterrupt) as exc:
+        if uncertain or isinstance(exc, KeyboardInterrupt):
+            _warn(
+                f"warning: the post may still have been created as "
+                f"at://{did}/app.bsky.feed.post/{rkey}; "
+                "check before posting again."
+            )
         raise
-    if existing is not None:
-        return existing
-    # Even a definite rejection of the retry says nothing about the first
-    # attempt, which may still be in flight and land after this lookup.
-    warn_post_may_exist()
-    raise retry_error
 
 
-def _public_did_doc_pds_url(endpoint: str) -> Optional[str]:
-    """Validate a server-supplied didDoc PDS endpoint as a public HTTPS origin."""
+def _blob_download_target(endpoint: str) -> Optional[tuple[str, str]]:
+    """Return a public HTTPS origin and a checked IP for a pinned download."""
     try:
         normalized = normalize_service_url(endpoint, service_name="PDS")
-    except ValueError:
+        parsed = urlparse(normalized)
+        if parsed.port not in (None, 443):
+            return None
+        host = (parsed.hostname or "").removesuffix(".")
+        origin = f"https://{_bracketed_host(host, None)}"
+        with _network_deadline(3, subject="Checking blob download host"):
+            _, _, addresses = _resolve_public_url(origin)
+        return origin, addresses[0]
+    except (ValueError, OSError):
         return None
-    parsed = urlparse(normalized)
-    if parsed.port not in (None, 443):
-        return None
-    hostname = (parsed.hostname or "").removesuffix(".")
-    if not hostname or hostname.lower() == "localhost":
-        return None
-    try:
-        literal_ip: Optional[ipaddress.IPv4Address | ipaddress.IPv6Address] = (
-            ipaddress.ip_address(hostname)
-        )
-    except ValueError:
-        literal_ip = None
-    if literal_ip is not None and not _is_public_unicast_address(literal_ip):
-        return None
-    return f"https://{_bracketed_host(hostname, None)}"
 
 
 def _image_embed_items(post: Dict) -> Optional[List[Dict]]:
@@ -4887,7 +4718,7 @@ def _image_embed_items(post: Dict) -> Optional[List[Dict]]:
 
 
 def _original_image_urls(pds_url: str, session: Dict, post: Dict) -> List[str]:
-    """Build public blob links from the uploaded images, without another request."""
+    """Build blob links after checking the advertised origin's DNS answers."""
     images = _image_embed_items(post)
     if not images:
         return []
@@ -4913,17 +4744,16 @@ def _original_image_urls(pds_url: str, session: Dict, post: Dict) -> List[str]:
             endpoint = service.get("serviceEndpoint")
             if not isinstance(endpoint, str):
                 continue
-            candidate = _public_did_doc_pds_url(endpoint)
-            if candidate is None:
-                continue
             if service_id in allowed_ids:
-                pds_url = candidate
-                fallback_pds = None
+                fallback_pds = endpoint
                 break
             if fallback_pds is None:
-                fallback_pds = candidate
+                fallback_pds = endpoint
+        # Bound DNS work even if the document advertises many services.
         if fallback_pds is not None:
-            pds_url = fallback_pds
+            target = _blob_download_target(fallback_pds)
+            if target is not None:
+                pds_url = target[0]
 
     urls: List[str] = []
     base_get_blob = _api_url(pds_url, "com.atproto.sync.getBlob")
@@ -4955,6 +4785,27 @@ def _original_image_curl_commands(post: Dict, image_urls: List[str]) -> List[str
 
     extensions = {"image/jpeg": ".jpg", "image/png": ".png",
                   "image/webp": ".webp", "image/gif": ".gif"}
+    if not image_urls:
+        return []
+    first = urlparse(image_urls[0])
+    target = _blob_download_target(f"{first.scheme}://{first.netloc}")
+    if target is None:
+        return [""] * len(image_urls)
+    origin, address = target
+    host = urlparse(origin).hostname
+    curl = ["curl", "--disable", "--globoff", "--fail", "--proto", "=https",
+            "--noproxy", "*", "--max-time", "60", "--max-filesize", str(MAX_IMAGE_SIZE_BYTES)]
+    if host != address:
+        curl.extend(["--resolve", f"{host}:443:{_bracketed_host(address, None)}"])
+    # Verify the exact bytes before opening an exclusive output file. The
+    # verifier also refuses oversized input on older curl versions.
+    verifier = (
+        "import hashlib,sys; "
+        f"data=sys.stdin.buffer.read({MAX_IMAGE_SIZE_BYTES + 1}); "
+        f"0<len(data)<={MAX_IMAGE_SIZE_BYTES} and hashlib.sha256(data).hexdigest()==sys.argv[1] "
+        "or sys.exit('Download failed or CID mismatch'); "
+        "f=open(sys.argv[2],'xb'); f.write(data); f.close()"
+    )
     commands = []
     used_numbers: set[int] = set()
     for item, url in zip(_image_embed_items(post) or [], image_urls, strict=True):
@@ -4964,9 +4815,16 @@ def _original_image_curl_commands(post: Dict, image_urls: List[str]) -> List[str
             number = secrets.randbelow(90_000_000) + 10_000_000
         used_numbers.add(number)
         filename = f"image_{number}{extension}"
-        commands.append(
-            f"curl --fail --location {shlex.quote(url)} --output {filename}"
-        )
+        cid = item["image"]["ref"]["$link"]
+        parsed = urlparse(url)
+        if (not _is_valid_blob_cid(cid) or parsed.scheme != "https"
+                or parsed.netloc != first.netloc):
+            raise ValueError("Inconsistent blob download target")
+        digest = base64.b32decode(cid[1:].upper() + "======")[4:].hex()
+        # Use exactly the canonical hostname pinned by --resolve.
+        download_url = origin + urlunparse(parsed._replace(scheme="", netloc=""))
+        verify = ["python3", "-I", "-c", verifier, digest, filename]
+        commands.append(shlex.join([*curl, download_url]) + " | " + shlex.join(verify))
     return commands
 
 
@@ -4988,33 +4846,6 @@ def _append_original_links_to_alt(post: Dict, image_urls: List[str]) -> None:
         item["alt"] = alt
 
 
-def _min_grapheme_count(text: str) -> int:
-    """Strict lower bound on UAX #29 extended grapheme clusters (exact on ASCII)."""
-    normalized = text.replace("\r\n", "\n")
-    if not normalized:
-        return 0
-    if normalized.isascii():
-        return len(normalized)
-    count = 1
-    for i in range(1, len(normalized)):
-        prev = normalized[i - 1]
-        curr = normalized[i]
-        # UAX #29 GB4/GB5: CR, LF, and ASCII controls always break on both sides.
-        if ord(prev) < 0x20 or ord(prev) == 0x7F or ord(curr) < 0x20 or ord(curr) == 0x7F:
-            count += 1
-        elif curr.isascii():
-            # Printable ASCII is never Extend, ZWJ, SpacingMark, Hangul, Indic,
-            # or Regional_Indicator; only a preceding GCB=Prepend (Cf/Lo/Mn)
-            # could ever join onto it (GB9b).
-            if prev.isascii() or unicodedata.category(prev) not in ("Cf", "Lo", "Mn"):
-                count += 1
-        elif prev.isascii() and unicodedata.category(curr) not in ("Mn", "Me", "Mc", "Cf", "Sk"):
-            # After printable ASCII, only Extend/ZWJ/SpacingMark (Mn/Me/Mc/Cf,
-            # plus emoji skin-tone modifiers in Sk) can continue the cluster.
-            count += 1
-    return count
-
-
 def _append_original_links_to_post(post: Dict, image_urls: List[str]) -> None:
     text = post["text"]
     byte_length = _utf8_byte_length(text, "Post text")
@@ -5032,54 +4863,49 @@ def _append_original_links_to_post(post: Dict, image_urls: List[str]) -> None:
             {"start": start, "end": byte_length},
             {"$type": "app.bsky.richtext.facet#link", "uri": url},
         ))
-    if byte_length > MAX_POST_BYTES:
-        raise ValueError(
-            f"Post text exceeds the {MAX_POST_BYTES:,}-byte limit "
-            f"(got {byte_length:,} bytes)."
-        )
     full_text = "".join(parts)
-    # Exact on ASCII and a strict UAX #29 lower bound when Unicode is present
-    # (so non-ASCII captions + links >300 graphemes still fail locally); exact
-    # multi-codepoint Unicode grapheme counting near 300 is left to the PDS.
-    if _min_grapheme_count(full_text) > 300:
-        raise ValueError(
-            "Post text including original-image links exceeds the 300-character limit. "
-            "Shorten the post or use --original-link-in-alt instead. Post not created."
-        )
+    _validate_text_length(full_text, with_links=True)
     post["text"] = full_text
     post["facets"] = facets
 
 
+def _write_receipt(
+    resp_body: Dict, image_urls: List[str], curl_commands: List[str], *, link_in_post: bool
+) -> None:
+    print(json.dumps(resp_body, indent=2))
+    if image_urls:
+        links, images = ("URL", "image") if len(image_urls) == 1 else ("URLs", "images")
+        post_notice = ""
+        if link_in_post:
+            subject = "This link" if len(image_urls) == 1 else "These links"
+            post_notice = f" ({subject} will also appear in the image post text on Bluesky)"
+        print(f"\nImportant: Use the following {links} to download "
+              f"the {images} from Bluesky{post_notice}:\n")
+        for url, command in zip(image_urls, curl_commands, strict=True):
+            print(url)
+            if command:
+                print("\nAlternative download option using curl:\n")
+                print(command)
+            else:
+                print("No verified curl command available for this origin.")
+            print()
+    # Detect a failed pipe or full output device while we still know the URI.
+    sys.stdout.flush()
+
+
 def create_post(args: argparse.Namespace) -> None:
-    _require_valid_utf8(args.handle, "Handle")
-    _require_valid_utf8(args.password, "Password")
-    allow_insecure = bool(getattr(args, "allow_insecure_pds", False))
-    args.pds_url = normalize_service_url(
-        args.pds_url, service_name="PDS", allow_insecure=allow_insecure
-    )
-    if getattr(args, "record_service_url", None) is not None:
-        args.record_service_url = normalize_service_url(
-            args.record_service_url,
-            service_name="record service",
-            allow_insecure=allow_insecure,
-        )
-    if getattr(args, "image", None) and getattr(args, "embed_url", None):
-        raise ValueError(
-            "Use only one media source: --image or --embed-url. "
-            "Either may be combined with --embed-ref."
-        )
-    if getattr(args, "text", None) is not None:
-        _validate_text_length(args.text)
-    if getattr(args, "lang", None) is not None:
-        _validate_language_args(args.lang)
-    locally_prepared = False
-    if (
-        getattr(args, "image", None)
-        and getattr(args, "prepared_images", None) is None
-        and _build_embed is _DEFAULT_BUILD_EMBED
-    ):
-        args.prepared_images = prepare_images(args.image, getattr(args, "alt_text", None))
-        locally_prepared = True
+    if not args.handle or not args.password:
+        raise ValueError("Both handle and password are required.")
+    validate_args(args)
+    _post_validated(args)
+
+
+def _post_validated(args: argparse.Namespace) -> None:
+    prepared = None
+    if getattr(args, "prepared_images", None) is not None:
+        prepared = _check_prepared_images(args)
+    elif args.image:
+        prepared = _prepare_validated_images(args.image, getattr(args, "alt_text", None))
     pool = _ApiSessionPool()
     pool_token = _API_SESSION_POOL.set(pool)
     try:
@@ -5091,18 +4917,28 @@ def create_post(args: argparse.Namespace) -> None:
             # so they run at once; a failure in the record side is reported
             # first.
             has_embed = bool(args.image or args.embed_url or args.embed_ref)
-            post, embed = _run_concurrently([
-                lambda: _build_post_record(args),
-                (lambda: _build_embed(args, access_token)) if has_embed else None,
-            ])
+            token = _ASSEMBLY_STOP.set(threading.Event())
+            try:
+                post, embed = _run_concurrently([
+                    lambda: _build_post_record(args),
+                    (lambda: _build_embed(args, access_token, prepared)) if has_embed else None,
+                ])
+            finally:
+                _ASSEMBLY_STOP.reset(token)
+            del prepared  # Release local image bytes before publication.
             if embed:
                 post["embed"] = embed
 
-            image_urls = _original_image_urls(args.pds_url, session, post)
-            curl_commands = _original_image_curl_commands(post, image_urls)
+            addresses = _RESOLVED_ADDRESSES.set({})
+            try:
+                image_urls = _original_image_urls(args.pds_url, session, post)
+                curl_commands = _original_image_curl_commands(post, image_urls)
+            finally:
+                _RESOLVED_ADDRESSES.reset(addresses)
             if getattr(args, "original_link_in_alt", False) and image_urls:
                 _append_original_links_to_alt(post, image_urls)
-            if getattr(args, "original_link_in_post", False) and image_urls:
+            link_in_post = bool(getattr(args, "original_link_in_post", False))
+            if link_in_post and image_urls:
                 _append_original_links_to_post(post, image_urls)
 
             print("\nCreating post:\n", file=sys.stderr)
@@ -5111,20 +4947,21 @@ def create_post(args: argparse.Namespace) -> None:
             resp_body = _publish_post(
                 args.pds_url, access_token, session["did"], post, verbose=args.verbose
             )
-            print(json.dumps(resp_body, indent=2))
-            if image_urls:
-                links, images = ("URL", "image") if len(image_urls) == 1 else ("URLs", "images")
-                post_notice = ""
-                if getattr(args, "original_link_in_post", False):
-                    subject = "This link" if len(image_urls) == 1 else "These links"
-                    post_notice = f" ({subject} will also appear in the image post text on Bluesky)"
-                print(f"\nImportant: Use the following {links} to download "
-                      f"the {images} from Bluesky{post_notice}:\n")
-                for url, command in zip(image_urls, curl_commands, strict=True):
-                    print(url)
-                    print("\nAlternative download option using curl:\n")
-                    print(command)
-                    print()
+            try:
+                _write_receipt(resp_body, image_urls, curl_commands, link_in_post=link_in_post)
+            except (OSError, ValueError, KeyboardInterrupt) as exc:
+                # A second failed flush at interpreter shutdown would mask
+                # the CLI exit status with 120. Leave caller-owned streams alone.
+                if __name__ == "__main__" and sys.stdout is sys.__stdout__:
+                    _close_quietly(sys.stdout)
+                message = (
+                    f"Post published as {resp_body['uri']}. Could not finish writing the receipt. "
+                    "Do not post again."
+                )
+                if isinstance(exc, KeyboardInterrupt):
+                    _warn(message)
+                    raise
+                raise ValueError(message) from exc
         except KeyboardInterrupt:
             interrupted = True
             raise
@@ -5137,8 +4974,6 @@ def create_post(args: argparse.Namespace) -> None:
             if not interrupted and isinstance(refresh_token, str) and refresh_token:
                 bsky_logout_session(args.pds_url, refresh_token)
     finally:
-        if locally_prepared:
-            args.prepared_images = None
         _API_SESSION_POOL.reset(pool_token)
         pool.close()
 
@@ -5196,17 +5031,29 @@ def _validate_image_args(args: argparse.Namespace) -> None:
         raise ValueError("--original-link-in-post requires --image.")
     if original_in_alt and not args.image:
         raise ValueError("--original-link-in-alt requires --image.")
-    if any(not path.strip() for path in args.image or ()):
-        raise ValueError("--image was given an empty value.")
-    if args.image and len(args.image) > MAX_IMAGES_PER_POST:
+    _validate_image_inputs(args.image or [], getattr(args, "alt_text", None), original_in_alt)
+
+
+def _validate_image_inputs(
+    image_paths: List[str], alt_texts: Optional[List[str]], original_in_alt: bool = False,
+) -> None:
+    if len(image_paths) > MAX_IMAGES_PER_POST:
         raise ValueError(f"At most {MAX_IMAGES_PER_POST} images per post.")
-    alt_texts = getattr(args, "alt_text", None)
-    if alt_texts and not args.image:
+    if any(not isinstance(path, str) or not path.strip() for path in image_paths):
+        raise ValueError("--image was given an empty value.")
+    if alt_texts and not image_paths:
         raise ValueError("--alt-text requires --image.")
-    if alt_texts and len(alt_texts) != len(args.image):
+    if alt_texts and len(alt_texts) != len(image_paths):
         raise ValueError("--alt-text count must match --image count.")
+    if alt_texts:
+        _validate_alt_texts(alt_texts, original_in_alt)
+
+
+def _validate_alt_texts(alt_texts: List[str], original_in_alt: bool) -> None:
     min_alt_suffix = len(ORIGINAL_IMAGE_ALT_PREFIX) + MIN_ORIGINAL_IMAGE_URL_CHARS
-    for index, alt_text in enumerate(alt_texts or (), 1):
+    for index, alt_text in enumerate(alt_texts, 1):
+        if not isinstance(alt_text, str):
+            raise ValueError("Alt text must be a string.")
         _require_valid_utf8(alt_text, "Alt text")
         if len(alt_text) > MAX_ALT_TEXT_CHARS:
             raise ValueError(
@@ -5235,14 +5082,23 @@ def _validate_embed_args(args: argparse.Namespace) -> None:
         parse_uri(args.embed_ref)
 
 
-def _validate_text_length(text: str) -> int:
+def _validate_text_length(text: str, *, with_links: bool = False) -> None:
     byte_length = _utf8_byte_length(text, "Post text")
     if byte_length > MAX_POST_BYTES:
         raise ValueError(
             f"Post text exceeds the {MAX_POST_BYTES:,}-byte limit "
             f"(got {byte_length:,} bytes)."
         )
-    return byte_length
+    # UAX #29 extended grapheme clusters. Facet offsets still use UTF-8 bytes.
+    if len(text) <= MAX_POST_GRAPHEMES:
+        return
+    import regex
+
+    if len(regex.findall(r"\X", text)) > MAX_POST_GRAPHEMES:
+        hint = "Shorten the post or use --original-link-in-alt instead." if with_links else "Shorten the post."
+        raise ValueError(
+            f"Post text exceeds the {MAX_POST_GRAPHEMES}-character limit. {hint} Post not created."
+        )
 
 
 def _is_valid_language_tag(language_tag: str) -> bool:
@@ -5323,43 +5179,33 @@ def validate_args(args: argparse.Namespace) -> None:
             if not value.strip():
                 raise ValueError(f"{flag} was given an empty value.")
             _require_valid_utf8(value, flag)
+    allow_insecure = getattr(args, "allow_insecure_pds", False)
     args.pds_url = normalize_service_url(
         args.pds_url,
         service_name="PDS",
-        allow_insecure=args.allow_insecure_pds,
+        allow_insecure=allow_insecure,
     )
-    args.record_service_url = normalize_service_url(
-        args.record_service_url,
-        service_name="record service",
-        allow_insecure=args.allow_insecure_pds,
-    )
+    if getattr(args, "record_service_url", None) is not None:
+        args.record_service_url = normalize_service_url(
+            args.record_service_url, service_name="record service", allow_insecure=allow_insecure,
+        )
+    elif args.embed_ref or getattr(args, "reply_to", None):
+        raise ValueError("A record service URL is required for quotes and replies.")
     _validate_image_args(args)
     _validate_embed_args(args)
-    _validate_language_args(args.lang)
-    if args.reply_to:
+    _validate_language_args(getattr(args, "lang", None))
+    if getattr(args, "reply_to", None):
         _require_post_collection(parse_uri(args.reply_to), "Reply target")
-    if not args.text.strip():
+    if not getattr(args, "text", None) or not args.text.strip():
         args.text = ""
-    byte_length = _validate_text_length(args.text)
+    _validate_text_length(args.text)
     if getattr(args, "original_link_in_post", False) and args.image:
-        n_images = len(args.image)
-        min_link_chars = (
-            (len(ORIGINAL_IMAGE_POST_PREFIX.format(format="JPG")) + MIN_ORIGINAL_IMAGE_URL_CHARS) * n_images
-            + 2 * (n_images - 1 + (1 if args.text else 0))
-        )
-        if byte_length + min_link_chars > MAX_POST_BYTES:
-            raise ValueError(
-                f"Post text exceeds the {MAX_POST_BYTES:,}-byte limit "
-                f"(at least {byte_length + min_link_chars:,} bytes with original-image links)."
-            )
-        min_graphemes = (
-            _min_grapheme_count(args.text) - int(args.text.endswith("\r")) + min_link_chars
-        )
-        if min_graphemes > 300:
-            raise ValueError(
-                "Post text including original-image links exceeds the 300-character limit. "
-                "Shorten the post or use --original-link-in-alt instead. Post not created."
-            )
+        # Model the smallest possible ASCII suffix with the real separators,
+        # so a trailing CR in the caption joins the first LF correctly.
+        shortest = ORIGINAL_IMAGE_POST_PREFIX.format(format="JPG") + "a" * MIN_ORIGINAL_IMAGE_URL_CHARS
+        parts = [args.text] if args.text else []
+        parts.extend([shortest] * len(args.image))
+        _validate_text_length("\n\n".join(parts), with_links=True)
 
 
 def _missing_content_usage(prog: str) -> tuple[str, ...]:
@@ -5378,6 +5224,7 @@ def _missing_content_usage(prog: str) -> tuple[str, ...]:
 
 def main():
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         description="Create a Bluesky post with optional facets, replies, and embeds",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -5405,7 +5252,9 @@ def main():
     parser.add_argument("--password", default=None,
                         help="Bluesky app password (prefer ATP_AUTH_PASSWORD env var; "
                              "values passed on the command line are visible to other local users via `ps`)")
-    parser.add_argument("text", nargs="?", default="", help="Post text content")
+    parser.add_argument("text", nargs="?", default=None, help="Post text content")
+    parser.add_argument("--text-stdin", action="store_true",
+                        help="Read literal UTF-8 post text from stdin, including newlines")
     parser.add_argument("--image", action="append", metavar="PATH",
                         help="Image file to attach (can be specified up to 4 times)")
     parser.add_argument("--alt-text", action="append", metavar="TEXT",
@@ -5417,7 +5266,10 @@ def main():
     parser.add_argument("--lang", action="append", metavar="CODE",
                         help="BCP 47 language tag (e.g., 'en'; at most 3)")
     parser.add_argument("--reply-to", metavar="URI", help="URI of post to reply to")
-    parser.add_argument("--embed-url", metavar="URL", help="URL to embed as a link card")
+    parser.add_argument("--embed-url", metavar="URL",
+                        help="Publish the complete URL, including any signed path or query")
+    parser.add_argument("--allow-http-preview", action="store_true",
+                        help="Allow unauthenticated HTTP card text and thumbnails")
     parser.add_argument(
         "--embed-ref",
         metavar="URI",
@@ -5426,8 +5278,7 @@ def main():
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="Print the complete pending record, and the body of a failed "
-             "createRecord, to stderr",
+        help="Print the pending record and safe publication status to stderr",
     )
     parser.add_argument("--self-test", "--test", action="store_true", dest="self_test",
                         help="Run local parser/validation tests and exit")
@@ -5439,6 +5290,18 @@ def main():
         print("self-tests passed")
         return
 
+    if args.text_stdin:
+        if args.text is not None:
+            exit_error("Use either --text-stdin or positional text.")
+        try:
+            raw = sys.stdin.buffer.read(MAX_POST_BYTES + 1)
+            if len(raw) > MAX_POST_BYTES:
+                exit_error(f"Post text exceeds the {MAX_POST_BYTES:,}-byte limit.")
+            args.text = raw.decode("utf-8")
+        except (OSError, UnicodeError):
+            exit_error(f"Could not read a UTF-8 post of at most {MAX_POST_BYTES:,} bytes from stdin.")
+    args.text = args.text or ""
+
     if not (
         args.text.strip()
         or args.image
@@ -5449,18 +5312,32 @@ def main():
 
     try:
         validate_args(args)
+        cli_password = args.password is not None
+        for name in ("handle", "password"):
+            if getattr(args, name) is None:
+                value = _env_nonblank("ATP_AUTH_" + name.upper())
+                if value:
+                    _require_valid_utf8(value, name.capitalize())
+                    setattr(args, name, value)
     except ValueError as e:
         exit_for_error(e)
 
-    if args.password is not None:
+    if cli_password:
         _warn(
             "warning: passing --password on the command line exposes it to other local "
             "users via `ps`; prefer the ATP_AUTH_PASSWORD environment variable."
         )
-    else:
-        args.password = _env_nonblank("ATP_AUTH_PASSWORD")
-    if args.handle is None:
-        args.handle = _env_nonblank("ATP_AUTH_HANDLE")
+    elif args.password:
+        # CLI options cannot redirect an environment secret to another origin.
+        try:
+            trusted = normalize_service_url(
+                _env_nonblank("ATP_PDS_HOST", strip=True) or DEFAULT_PDS_URL,
+                service_name="PDS", allow_insecure=args.allow_insecure_pds,
+            )
+        except ValueError as exc:
+            exit_for_error(exc)
+        if trusted != args.pds_url:
+            exit_error("Set ATP_PDS_HOST to the intended PDS before using ATP_AUTH_PASSWORD.")
 
     if not args.handle or not args.password:
         exit_error(
@@ -5470,28 +5347,14 @@ def main():
         )
 
     try:
-        _require_valid_utf8(args.handle, "Handle")
-        _require_valid_utf8(args.password, "Password")
-    except ValueError as e:
-        exit_for_error(e)
-
-    args.prepared_images = None
-    args._release_prepared_images = False
-    if args.image:
-        try:
-            args.prepared_images = prepare_images(args.image, args.alt_text)
-            args._release_prepared_images = True
-        except ValueError as e:
-            exit_for_error(e)
-
-    try:
-        create_post(args)
-    except requests.exceptions.InvalidHeader:
-        exit_error("Error: API request failed: InvalidHeader")
-    except (XrpcError, ValueError) as e:
+        _post_validated(args)
+    except XrpcError as e:
         exit_for_error(e)
     except requests.RequestException as e:
-        exit_error(f"Error: API request failed: {e}")
+        # Transport exceptions can quote the failing Authorization header.
+        exit_error(f"Error: API request failed: {type(e).__name__}")
+    except ValueError as e:
+        exit_for_error(e)
 
 
 if __name__ == "__main__":
