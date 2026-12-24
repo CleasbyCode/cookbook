@@ -74,23 +74,19 @@ password to disk.
 python3 create_bsky_post.py "Hello, Bluesky! #greetings"
 
 # up to 4 images, one --alt-text each, in order
-python3 create_bsky_post.py "Sunset over the bay" \
-    --image sunset.jpg --alt-text "Orange sunset over a calm bay"
+python3 create_bsky_post.py "Sunset over the bay" --image sunset.jpg --alt-text "Orange sunset over a calm bay"
 
 # website card built from the page's Open Graph tags
 python3 create_bsky_post.py "Worth a read" --embed-url "https://example.com/article"
 
 # reply
-python3 create_bsky_post.py "Replying" \
-    --reply-to "at://did:plc:xxx/app.bsky.feed.post/yyy"
+python3 create_bsky_post.py "Replying" --reply-to "at://did:plc:xxx/app.bsky.feed.post/yyy"
 
 # quote post -- bsky.app URLs work as well as at:// URIs
-python3 create_bsky_post.py "Quoting this post" \
-    --embed-ref "https://bsky.app/profile/example.com/post/yyy"
+python3 create_bsky_post.py "Quoting this post" --embed-ref "https://bsky.app/profile/example.com/post/yyy"
 
 # quote post with attached media (record-with-media)
-python3 create_bsky_post.py "Quoted with media" \
-    --embed-ref "at://did:plc:xxx/app.bsky.feed.post/yyy" --image photo.jpg
+python3 create_bsky_post.py "Quoted with media" --embed-ref "at://did:plc:xxx/app.bsky.feed.post/yyy" --image photo.jpg
 
 # language tags (at most 3)
 python3 create_bsky_post.py "สวัสดีชาวโลก! Hello World!" --lang th --lang en-US
@@ -148,8 +144,7 @@ See [download links and verification](#download-links-and-verification).
 To put a clickable original-image download link directly in the post, run
 
 ```bash
-python3 create_bsky_post.py "Test" --image jrif_8328829d6.jpg \
-    --alt-text "Steg image test" --original-link-in-post
+python3 create_bsky_post.py "Test" --image jrif_8328829d6.jpg --alt-text "Steg image test" --original-link-in-post
 ```
 
 The helper preserves a nonblank caption, inserts a blank line after it and
