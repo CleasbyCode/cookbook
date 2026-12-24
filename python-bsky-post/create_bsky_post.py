@@ -53,6 +53,7 @@ import queue
 import re
 import socket
 import stat
+import string
 import struct
 import sys
 import tempfile
@@ -71,8 +72,8 @@ from functools import lru_cache
 from http.cookiejar import DefaultCookiePolicy
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
-from urllib.parse import ParseResult, urlencode, urljoin, urlparse, urlunparse
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Union
+from urllib.parse import ParseResult, quote, urlencode, urljoin, urlparse, urlunparse
 
 import idna
 import requests
@@ -168,9 +169,14 @@ URL_REGEX = re.compile(
     r"(?<![\w/])((?:https?://)[^\s<>\"`\u200b]+)",
     re.IGNORECASE,
 )
-# Mirrors official composer hashtag/cashtag boundaries.
+# Mirrors official composer hashtag/cashtag boundaries. The last line of the
+# set is this script's own: a BOM or a BiDi mark (an RTL tag is often followed
+# by U+200F) ends the tag rather than becoming an invisible part of it.
 HASHTAG_REGEX = re.compile(
-    r"(^|\s)([#＃])(?!️)([^\s­⁠ ​‌‍⃢]+)"
+    r"(^|\s)([#＃])(?!" "\ufe0f" r")([^\s"
+    "\u00ad\u2060\u200a\u200b\u200c\u200d\u20e2"
+    "\ufeff\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"
+    r"]+)"
 )
 CASHTAG_REGEX = re.compile(
     r"(^|\s|\()\$([A-Za-z][A-Za-z0-9]{0,4})"
@@ -321,50 +327,6 @@ def _run_deadline_job(
     return deliver(succeeded, value)
 
 
-class _DeadlineWorker:
-    """One reusable daemon worker thread for deadline-bounded blocking ops.
-
-    An operation that finishes on time returns this worker to its pool for
-    later calls within the same create_post() run. One that is abandoned
-    (DeadlineExceeded or KeyboardInterrupt) marks the worker detached so it
-    finishes disposing its resources and exits rather than being reused.
-    """
-
-    def __init__(self, pool: "_ApiSessionPool") -> None:
-        self._pool = pool
-        self._jobs: queue.Queue[Optional[tuple[Callable[[], Any], Callable[[bool, Any], bool]]]] = (
-            queue.Queue(maxsize=1)
-        )
-        self.thread = threading.Thread(
-            target=self._loop,
-            name="bsky-download-operation",
-            daemon=True,
-        )
-
-    def _loop(self) -> None:
-        while True:
-            job = self._jobs.get()
-            if job is None:
-                return
-            completed = _run_deadline_job(*job)
-            del job  # Release request bodies and responses before going idle.
-            if not completed or not self._pool.return_worker(self):
-                return
-
-    def submit(
-        self,
-        action: Callable[[], Any],
-        deliver: Callable[[bool, Any], bool],
-    ) -> None:
-        self._jobs.put_nowait((action, deliver))
-
-    def stop(self) -> None:
-        try:
-            self._jobs.put_nowait(None)
-        except queue.Full:
-            pass
-
-
 class _InFlightLookup:
     """Synchronizes concurrent callers coalescing onto one idempotent XRPC GET."""
 
@@ -386,20 +348,11 @@ class _ApiSessionPool:
     API_SESSION_MAX_IDLE_SECONDS is closed instead of reused: a server may
     drop an idle keep-alive connection (Node.js does after 5 s), and a POST
     sent into one that just closed fails rather than being retried.
-
-    The pool also recycles idle daemon workers for _run_before_download_deadline
-    during the run so each API call does not create two fresh OS threads
-    (abandoned workers are never returned, and close() stops all idle workers),
-    and coalesces duplicate resolveHandle and getRecord lookups across concurrent
-    post-assembly stages within the same run.
     """
-
-    _MAX_IDLE_WORKERS = MENTION_RESOLUTION_WORKERS
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._idle: Dict[str, List[tuple[float, requests.Session]]] = {}
-        self._idle_workers: List[_DeadlineWorker] = []
         self._resolved_handles: Dict[tuple[str, str], Optional[str]] = {}
         self._inflight_handles: Dict[tuple[str, str], _InFlightLookup] = {}
         self._records: Dict[tuple[str, str], Dict[str, Any]] = {}
@@ -436,19 +389,6 @@ class _ApiSessionPool:
                 self._idle.setdefault(origin, []).append((time.monotonic(), session))
                 return
         _close_quietly(session)
-
-    def lease_worker(self) -> Optional[_DeadlineWorker]:
-        with self._lock:
-            if self._idle_workers:
-                return self._idle_workers.pop()
-        return None
-
-    def return_worker(self, worker: _DeadlineWorker) -> bool:
-        with self._lock:
-            if not self._closed and len(self._idle_workers) < self._MAX_IDLE_WORKERS:
-                self._idle_workers.append(worker)
-                return True
-        return False
 
     def _coalesce_lookup(
         self,
@@ -559,12 +499,8 @@ class _ApiSessionPool:
             self._closed = True
             sessions = [session for idle in self._idle.values() for _, session in idle]
             self._idle.clear()
-            workers = list(self._idle_workers)
-            self._idle_workers.clear()
             self._resolved_handles.clear()
             self._records.clear()
-        for worker in workers:
-            worker.stop()
         _close_quietly(*sessions)
 
 
@@ -601,7 +537,9 @@ _NETWORK_TIMEOUT_SUBJECT: ContextVar[str] = ContextVar(
 # Validated public addresses by A-label host, for one link card: its page,
 # every redirect hop (an http:// to https:// one included: the port plays no
 # part in which addresses a name has) and its og:image. A host met again is
-# neither looked up again nor able to answer differently within the card.
+# neither looked up again nor able to answer differently within the card. An
+# empty list is a lookup that failed. One post's original-image links share a
+# cache of their own.
 _RESOLVED_ADDRESSES: ContextVar[Optional[Dict[str, List[str]]]] = ContextVar(
     "_RESOLVED_ADDRESSES",
     default=None,
@@ -835,13 +773,10 @@ def normalize_service_url(
 def _remaining_download_time(
     deadline: float,
     operation: str,
-    *,
-    subject: Optional[str] = None,
 ) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        label = _NETWORK_TIMEOUT_SUBJECT.get() if subject is None else subject
-        raise DeadlineExceeded(f"{label} timed out while {operation}")
+        raise DeadlineExceeded(f"{_NETWORK_TIMEOUT_SUBJECT.get()} timed out while {operation}")
     return remaining
 
 
@@ -962,31 +897,16 @@ def _run_before_download_deadline(
     def run_in_context() -> Any:
         return context.run(action)
 
-    pool = _API_SESSION_POOL.get()
-    pooled_worker = pool.lease_worker() if pool is not None else None
-    thread: Optional[threading.Thread] = None
-    submitted = False
+    thread = threading.Thread(
+        target=_run_deadline_job,
+        args=(run_in_context, deliver),
+        name="bsky-download-operation",
+        daemon=True,
+    )
     try:
-        if pooled_worker is not None:
-            pooled_worker.submit(run_in_context, deliver)
-            submitted = True
-        elif pool is not None:
-            fresh_worker = _DeadlineWorker(pool)
-            thread = fresh_worker.thread
-            fresh_worker.submit(run_in_context, deliver)
-            # Started inside the try: thread.start() itself blocks until the
-            # thread is running, and an interrupt there leaves a live worker.
-            thread.start()
-            submitted = True
-        else:
-            thread = threading.Thread(
-                target=_run_deadline_job,
-                args=(run_in_context, deliver),
-                name="bsky-download-operation",
-                daemon=True,
-            )
-            thread.start()
-            submitted = True
+        # Started inside the try: thread.start() itself blocks until the
+        # thread is running, and an interrupt there leaves a live worker.
+        thread.start()
         # Queue delivery wakes immediately on success. During assembly bound
         # the wait for a sibling failure, using the same handoff as a timeout.
         stop = _ASSEMBLY_STOP.get()
@@ -1007,17 +927,11 @@ def _run_before_download_deadline(
             f"{_NETWORK_TIMEOUT_SUBJECT.get()} timed out while {operation}"
         ) from exc
     except BaseException as exc:
-        if not submitted:
-            if pooled_worker is not None:
-                # Interrupted between lease_worker() and submit(): stop the
-                # leased worker and keep resource ownership with the caller.
-                pooled_worker.stop()
-                raise
-            # If thread.start() failed before launching an OS thread (e.g.
-            # RuntimeError / EAGAIN), no worker exists to run dispose_abandoned:
-            # leave ownership with the caller so it cleans up synchronously.
-            if isinstance(exc, Exception) and thread is not None and thread.ident is None:
-                raise
+        # If thread.start() failed before launching an OS thread (e.g.
+        # RuntimeError / EAGAIN), no worker exists to run dispose_abandoned:
+        # leave ownership with the caller so it cleans up synchronously.
+        if isinstance(exc, Exception) and thread.ident is None:
+            raise
         # Our own deadline expired (DeadlineExceeded), or the wait (or
         # thread.start() after spawning) was interrupted: the worker keeps
         # running, so hand its resources over.
@@ -1131,8 +1045,10 @@ def _resolve_public_url(url: str) -> tuple[ParseResult, str, List[str]]:
     cache_key = hostname.removesuffix(".")
     cache = _RESOLVED_ADDRESSES.get()
     cached = None if cache is None else cache.get(cache_key)
-    if cached is not None:
+    if cached:
         return parsed, hostname, list(cached)
+    if cached is not None:
+        raise _DestinationRejected("Could not verify the download host")
 
     def resolve() -> Any:
         return socket.getaddrinfo(
@@ -1142,19 +1058,14 @@ def _resolve_public_url(url: str) -> tuple[ParseResult, str, List[str]]:
         )
 
     try:
-        deadline = _DOWNLOAD_DEADLINE.get()
-        infos = (
-            resolve()
-            if deadline is None
-            else _run_before_download_deadline(
-                resolve,
-                deadline,
-                f"resolving {hostname!r}",
-            )
+        infos = _run_before_download_deadline(
+            resolve, _DOWNLOAD_DEADLINE.get(), f"resolving {hostname!r}"
         )
     except (OSError, DeadlineExceeded) as exc:
         # Without an address the destination has never passed the public-IP
         # check. Do not publish a private or mistyped name as a bare card.
+        if cache is not None:
+            cache[cache_key] = []
         raise _DestinationRejected("Could not verify the download host") from exc
 
     addresses: List[str] = []
@@ -1286,12 +1197,10 @@ class _PinnedHTTPSAdapter(HTTPAdapter):
     requests' default context loads.
     """
 
-    def __init__(self, hostname: str, *, _prevalidated: bool = False):
-        # _ascii_hostname keeps a DNS root dot; urllib3 strips it from SNI but
-        # not from assert_hostname, so no certificate would match "host.".
-        self._hostname = (
-            hostname if _prevalidated else _ascii_hostname(hostname).removesuffix(".")
-        )
+    def __init__(self, hostname: str):
+        # An A-label or IP literal without the DNS root dot: urllib3 strips the
+        # dot from SNI but not from assert_hostname, and no certificate has it.
+        self._hostname = hostname
         self._ca_bundle = _requests_ca_bundle()
         self._ssl_context: Optional[Any] = _PINNED_SSL_CONTEXTS.lease(self._ca_bundle)
         # One pinned address serves one request, so one connection suffices.
@@ -1327,7 +1236,6 @@ def _streamed_response_scope(
 @contextmanager
 def _open_pinned_response(
     url: str,
-    timeout: float,
 ) -> Iterator[requests.Response]:
     """Open one response using one of a bounded set of validated addresses."""
     parsed, hostname, addresses = _resolve_public_url(url)
@@ -1335,8 +1243,7 @@ def _open_pinned_response(
     attempts = addresses[:MAX_DOWNLOAD_ADDRESS_ATTEMPTS]
     scheme = parsed.scheme.lower()
     hostname_no_dot = hostname.removesuffix(".")
-    host_port = None if parsed.port == EXTERNAL_FETCH_PORTS.get(scheme) else parsed.port
-    host_header = _bracketed_host(hostname_no_dot, host_port)
+    host_header = _bracketed_host(hostname_no_dot, None)
     connecting_to = f"connecting to {_url_for_log(url)!r}"
     for attempt, address in enumerate(attempts, start=1):
         session = _new_session()
@@ -1350,13 +1257,9 @@ def _open_pinned_response(
 
         try:
             if scheme == "https":
-                adapter = _PinnedHTTPSAdapter(hostname_no_dot, _prevalidated=True)
+                adapter = _PinnedHTTPSAdapter(hostname_no_dot)
                 session.mount("https://", adapter)
-            remaining = (
-                timeout
-                if deadline is None
-                else _remaining_download_time(deadline, connecting_to)
-            )
+            remaining = _remaining_download_time(deadline, connecting_to)
             left = len(attempts) - attempt + 1
             request_timeout: Any = (
                 (min(DOWNLOAD_CONNECT_ATTEMPT_SECONDS, remaining / left), remaining)
@@ -1373,20 +1276,14 @@ def _open_pinned_response(
                     allow_redirects=False,
                 )
 
-            response = (
-                request()
-                if deadline is None
-                else _run_before_download_deadline(
-                    request,
-                    deadline,
-                    connecting_to,
-                    dispose_abandoned=(
-                        lambda late_response, owned=session: _close_quietly(
-                            late_response, owned
-                        )
-                    ),
-                    on_abandon=connecting.hand_off,
-                )
+            response = _run_before_download_deadline(
+                request,
+                deadline,
+                connecting_to,
+                dispose_abandoned=(
+                    lambda late_response, owned=session: _close_quietly(late_response, owned)
+                ),
+                on_abandon=connecting.hand_off,
             )
         except DeadlineExceeded:
             if not connecting.handed_off:
@@ -1394,8 +1291,7 @@ def _open_pinned_response(
             raise
         except requests.RequestException as exc:
             close_session()
-            if deadline is not None:
-                _remaining_download_time(deadline, connecting_to)
+            _remaining_download_time(deadline, connecting_to)
             if attempt < len(attempts):
                 continue
             raise requests.RequestException(
@@ -1406,6 +1302,12 @@ def _open_pinned_response(
             if not connecting.handed_off:
                 close_session()
             raise
+
+        # Within a card, start the next request to this host at the address that
+        # answered: an unreachable one costs its connect timeout only once.
+        cache = _RESOLVED_ADDRESSES.get()
+        if attempt > 1 and cache is not None and hostname_no_dot in cache:
+            cache[hostname_no_dot] = [address] + [ip for ip in addresses if ip != address]
 
         with _streamed_response_scope(response, session) as cleanup:
             try:
@@ -1490,19 +1392,14 @@ def _read_response_body(
         )
 
     deadline = _DOWNLOAD_DEADLINE.get()
-    timeout_subject = _NETWORK_TIMEOUT_SUBJECT.get()
 
     def tighten_socket_deadline() -> None:
-        if deadline is not None:
-            remaining = _remaining_download_time(
-                deadline, "reading the response body", subject=timeout_subject
-            )
-            _set_response_socket_timeout(resp, remaining)
+        _set_response_socket_timeout(
+            resp, _remaining_download_time(deadline, "reading the response body")
+        )
 
     def read_head() -> _HtmlHead:
         head = _HeadPrefix(max_bytes)
-        if deadline is not None:
-            head.set_deadline(deadline, subject=timeout_subject)
         tighten_socket_deadline()
         for chunk in resp.iter_content(DOWNLOAD_CHUNK_SIZE):
             if chunk and head.feed(chunk):
@@ -1524,17 +1421,32 @@ def _read_response_body(
         return bytes(body)
 
     reader = read_head if html_head_only else read_body
-    if deadline is None:
-        return reader()
     cleanup = _ABANDONED_RESPONSE_CLEANUP.get()
     return _run_before_download_deadline(
         reader,
         deadline,
         "reading the response body",
-        dispose_abandoned=(
-            None if cleanup is None else lambda _late_body: cleanup.close()
-        ),
-        on_abandon=None if cleanup is None else cleanup.hand_off,
+        dispose_abandoned=lambda _late_body: cleanup.close(),
+        on_abandon=cleanup.hand_off,
+    )
+
+
+_URL_AUTHORITY_REGEX = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#\\]*")
+
+
+def _join_url_reference(base_url: str, reference: str) -> str:
+    """Resolve a link from a page or a redirect as a browser would.
+
+    Spaces and non-ASCII characters after the authority are percent-encoded
+    (as UTF-8), so "/my photo.jpg" is fetched rather than refused. A host is
+    left as it is, for _parse_url and _ascii_hostname to judge, and so are
+    control characters and malformed "%" escapes, which stay refused.
+    """
+    joined = urljoin(base_url, reference)
+    authority = _URL_AUTHORITY_REGEX.match(joined)
+    end = authority.end() if authority is not None else 0
+    return joined[:end] + re.sub(
+        r"[^\x00-\x1f\x21-\x7f]+", lambda match: quote(match.group()), joined[end:]
     )
 
 
@@ -1549,7 +1461,15 @@ def _redirect_target(resp: requests.Response, current_url: str) -> str:
     # Before urljoin, as for og:image: collapsing "../" segments is slow.
     if len(location) > MAX_URL_LENGTH:
         raise ValueError(f"Redirect target exceeds {MAX_URL_LENGTH} characters")
-    return urljoin(current_url, location)
+    # http.client decodes header bytes as Latin-1, but a raw non-ASCII path is
+    # UTF-8 in practice. Bytes that are not are percent-encoded one by one.
+    try:
+        location = location.encode("latin-1").decode("utf-8")
+    except UnicodeDecodeError:
+        location = quote(location.encode("latin-1"), safe=string.printable)
+    except UnicodeEncodeError:
+        pass  # not from http.client: already text
+    return _join_url_reference(current_url, location)
 
 
 # Real Content-Type values are a few dozen characters. Python's email header
@@ -1601,7 +1521,7 @@ def _safe_download(
                     f"Redirect loop detected at {_url_for_log(current)!r}"
                 )
             visited.add(current)
-            with _open_pinned_response(current, timeout) as resp:
+            with _open_pinned_response(current) as resp:
                 status_code = resp.status_code
                 if status_code in REDIRECT_STATUS_CODES:
                     if redirects_followed >= MAX_REDIRECTS:
@@ -1638,6 +1558,16 @@ def _safe_download(
                     raise ValueError(
                         f"Refusing {media_type[:MAX_ECHOED_HEADER_CHARS]!r} response from "
                         f"{_url_for_log(current)!r}"
+                    )
+                # Older releases buffer an endless chunk-size line without limit.
+                # Only here: a service's reply to a write must still be read.
+                if (
+                    "chunked" in resp.headers.get("Transfer-Encoding", "").lower()
+                    and not _urllib3_has_bounded_decoding()
+                ):
+                    raise ValueError(
+                        "Refusing chunked response: urllib3 2.8.0 or newer is "
+                        "required to read one safely"
                     )
                 return (
                     _read_response_body(
@@ -1861,13 +1791,19 @@ def bsky_login_session(pds_url: str, handle: str, password: str) -> Dict:
     # lookup are checked against, so a blank or malformed token or a non-DID
     # value is refused here rather than sent on or echoed. None is quoted: two
     # are credentials. A missing refresh token only means no logout.
+    refresh_token = data.get("refreshJwt")
     if not _is_bearer_token(access_token):
-        raise ValueError("createSession response has a missing or malformed accessJwt")
-    if data.get("refreshJwt") is not None and not _is_bearer_token(data["refreshJwt"]):
-        raise ValueError("createSession response has a malformed refreshJwt")
-    if not _is_did(did):
-        raise ValueError("createSession response has a missing or malformed did")
-    return data
+        problem = "missing or malformed accessJwt"
+    elif refresh_token is not None and not _is_bearer_token(refresh_token):
+        problem = "malformed refreshJwt"
+    elif not _is_did(did):
+        problem = "missing or malformed did"
+    else:
+        return data
+    # The PDS did open a session: end it rather than leave it to expire.
+    if _is_bearer_token(refresh_token):
+        bsky_logout_session(pds_url, refresh_token)
+    raise ValueError(f"createSession response has a {problem}")
 
 
 def bsky_logout_session(pds_url: str, refresh_token: str) -> None:
@@ -2034,7 +1970,9 @@ def parse_mentions(text: str, byte_offsets: Optional[List[int]] = None) -> List[
     mentions: List[Dict] = []
     for match in MENTION_REGEX.finditer(text):
         start, end = match.span(1)
-        if _has_wordlike_boundary(text, start - 1, -1, "@") or _has_wordlike_boundary(text, end, 1, "@"):
+        # After "/" or "=" it is part of a web address typed without its scheme
+        # ("medium.com/@alice.bsky.social"), which URL_REGEX does not see.
+        if _has_wordlike_boundary(text, start - 1, -1, "@/=") or _has_wordlike_boundary(text, end, 1, "@"):
             continue
         # Only sentence punctuation is trimmed; anything else invalid in the
         # candidate rejects it whole rather than shortening it to another handle.
@@ -2135,19 +2073,14 @@ def _strip_tag_trailing_punctuation(tag: str) -> str:
 
 def _valid_tag_value(tag: str) -> bool:
     if (
-        not tag
-        # U+FE0F only as the first character, as in the official composer
-        # ("#\u2764\ufe0flove" stays a tag).
-        or tag[0] == "\ufe0f"
+        # Direct callers get the same rule as text: not empty, no leading
+        # U+FE0F ("#\u2764\ufe0flove" stays a tag), nothing that ends a tag.
+        HASHTAG_REGEX.fullmatch("#" + tag) is None
         or len(tag.encode("UTF-8")) > MAX_TAG_BYTES
-        # HASHTAG_REGEX already ends a tag at U+20E2 and at the format and
-        # space characters (soft hyphen, word joiner, zero-width ones) that
-        # the categories catch; this keeps direct callers to the same rule.
-        or "\u20e2" in tag
-        or any(
-            unicodedata.category(character).startswith(("C", "Z"))
-            for character in tag
-        )
+        # Not every "C" category: an emoji newer than this Python's Unicode
+        # tables is unassigned (Cn), and flags such as England's are spelled
+        # with format characters (Cf).
+        or any(unicodedata.category(character) in ("Cc", "Cs") for character in tag)
     ):
         return False
     # Only nonspacing/enclosing marks can safely be discounted here. Spacing
@@ -2166,6 +2099,7 @@ def _valid_tag_value(tag: str) -> bool:
     return any(
         not "0" <= character <= "9"
         and not unicodedata.category(character).startswith("P")
+        and unicodedata.category(character) != "Cf"  # invisible on its own
         for character in tag
     )
 
@@ -2709,9 +2643,9 @@ def get_reply_refs(record_service_url: str, parent_uri: str) -> Dict:
 
 # === Image Preflight, Isolated Worker & Blob Upload ===
 
-# Single source of truth for functions running both in-process and inside the
-# resource-bounded worker subprocess (no inspect.getsource disk reads).
-_IMAGE_PREFLIGHT_SOURCE = r'''
+# The one check that runs both here and inside the resource-bounded worker
+# subprocess, kept as text so that no source file is read to build the worker.
+_DIMENSION_CHECK_SOURCE = r'''
 def _validate_image_dimensions(width: int, height: int) -> None:
     if width <= 0 or height <= 0:
         raise ValueError(f"Image has invalid dimensions: {width}x{height}")
@@ -2724,6 +2658,8 @@ def _validate_image_dimensions(width: int, height: int) -> None:
         raise ValueError(
             f"Image has too many pixels ({pixels:,}; limit is {MAX_IMAGE_PIXELS:,})"
         )
+'''
+exec(_DIMENSION_CHECK_SOURCE)
 
 
 def _preflight_webp_dimensions(img_bytes: bytes) -> None:
@@ -2851,21 +2787,16 @@ def _preflight_image(img_bytes: bytes) -> str:
         _preflight_webp_dimensions(img_bytes)
         return "WEBP"
     raise ValueError("Unsupported or invalid image format; expected JPEG, PNG, GIF, or WebP")
-'''
 
 _IMAGE_DECODER_SOURCE = r'''
 def _inspect_image_decoded(
     img_bytes: bytes,
     *,
-    preflighted_format: Optional[str] = None,
+    image_format: str,
 ) -> Dict[str, Any]:
     from PIL import Image, ImageFile
 
     Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
-    if preflighted_format is not None and preflighted_format in IMAGE_FORMAT_PLUGINS:
-        image_format = preflighted_format
-    else:
-        image_format = _preflight_image(img_bytes)
     importlib.import_module(IMAGE_FORMAT_PLUGINS[image_format])
     if image_format not in Image.OPEN:
         raise ValueError(f"This Pillow build cannot decode {image_format} images")
@@ -2881,7 +2812,10 @@ def _inspect_image_decoded(
         with img:
             width, height = img.size
             _validate_image_dimensions(width, height)
-            frame_count = getattr(img, "n_frames", 1)
+            # A JPEG's extra "frames" are secondary images (MPO: a depth map, a
+            # second lens) that nothing shows, and editors often drop them but
+            # keep the index: only the main image has to decode.
+            frame_count = 1 if image_format == "JPEG" else getattr(img, "n_frames", 1)
             if frame_count > MAX_IMAGE_FRAMES:
                 raise ValueError(f"Image exceeds the {MAX_IMAGE_FRAMES}-frame limit")
             if width * height * frame_count > MAX_IMAGE_DECODED_PIXELS:
@@ -2935,17 +2869,11 @@ def _image_worker_main() -> None:
             if getattr(PIL, "__version__", None) != REMOTE_PILLOW_VERSION:
                 raise ValueError("Remote thumbnails require Pillow " + REMOTE_PILLOW_VERSION)
         results: List[Dict[str, Any]] = []
-        index = 0
+        formats = iter(_IMAGE_FORMATS)
         for img_bytes in _read_image_batch(sys.stdin.buffer):
-            preflighted = (
-                _PREFLIGHTED_FORMATS[index]
-                if _PREFLIGHTED_FORMATS is not None and index < len(_PREFLIGHTED_FORMATS)
-                else None
-            )
-            index += 1
             try:
                 results.append(
-                    {"image": _inspect_image_decoded(img_bytes, preflighted_format=preflighted)}
+                    {"image": _inspect_image_decoded(img_bytes, image_format=next(formats))}
                 )
             except Exception as exc:
                 results.append({"error": _worker_error_text(exc)})
@@ -3009,39 +2937,29 @@ _IMAGE_WORKER_CONSTANTS = (
 )
 
 
-@lru_cache(maxsize=1)
-def _image_preflight() -> tuple[Callable[[bytes], str], Callable[[int, int], None]]:
-    """Load only the shared header checks into a private namespace."""
-    scope = {name: globals()[name] for name in _IMAGE_WORKER_CONSTANTS}
-    scope["struct"] = struct
-    exec(compile(_IMAGE_PREFLIGHT_SOURCE, "<image-preflight>", "exec"), scope)
-    return scope["_preflight_image"], scope["_validate_image_dimensions"]
-
-
-def _image_worker_body(preflighted_formats: Optional[List[str]] = None) -> str:
+def _image_worker_body(preflighted_formats: List[str]) -> str:
     """Build the isolated decoder with the batch's preflight results."""
     return "\n".join([
-        "import importlib, io, json, struct, sys, warnings",
+        "import importlib, io, json, sys, warnings",
         *[f"{name} = {globals()[name]!r}" for name in _IMAGE_WORKER_CONSTANTS],
-        f"_PREFLIGHTED_FORMATS = {preflighted_formats!r}",
-        _compact_worker_source(_IMAGE_PREFLIGHT_SOURCE + _IMAGE_DECODER_SOURCE),
+        f"_IMAGE_FORMATS = {preflighted_formats!r}",
+        _compact_worker_source(_DIMENSION_CHECK_SOURCE + _IMAGE_DECODER_SOURCE),
         "_image_worker_main()\n",
     ])
 
 
-def _image_worker_program(body: Optional[str] = None) -> str:
+def _image_worker_program(body: str) -> str:
     """Install limits before importing any decoder dependencies."""
     prelude = _compact_worker_source(
         "from __future__ import annotations\n" + _IMAGE_WORKER_LIMITS + _IMAGE_WORKER_PRELUDE_MAIN
     )
-    return prelude + "\n" + (_image_worker_body() if body is None else body)
+    return prelude + "\n" + body
 
 
 def _validated_worker_image(info: Any) -> Dict[str, Any]:
     if not isinstance(info, dict) or type(info.get("width")) is not int or type(info.get("height")) is not int:
         raise ValueError("Image decoder returned invalid dimensions")
-    _, validate_dimensions = _image_preflight()
-    validate_dimensions(info["width"], info["height"])
+    _validate_image_dimensions(info["width"], info["height"])
     if info.get("mimetype") not in IMAGE_FORMAT_MIMETYPES.values():
         raise ValueError("Image decoder returned an invalid MIME type")
     return info
@@ -3142,10 +3060,6 @@ def _stream_images_to_worker_process(
     ) as proc:
         stdin_pipe = proc.stdin
         proc.stdin = None
-        if stdin_pipe is None:
-            proc.kill()
-            proc.wait()
-            raise ValueError("Could not start bounded image validation")
 
         def feed_stdin() -> None:
             try:
@@ -3186,14 +3100,10 @@ def _stream_images_to_worker_process(
 def _inspect_images_in_worker(
     images: List[bytes],
     *,
-    preflighted_formats: Optional[List[str]] = None,
+    preflighted_formats: List[str],
     remote: bool = False,
 ) -> List[Dict[str, Any]]:
     """Decode a whole batch in one bounded process."""
-    if not images:
-        return []
-    if len(images) > MAX_IMAGES_PER_POST:
-        raise ValueError(f"At most {MAX_IMAGES_PER_POST} images per post.")
     budget = MAX_IMAGE_WORKER_STARTUP_SECONDS + MAX_IMAGE_DECODE_SECONDS * len(images)
     import_paths = _worker_import_paths()
     worker_program = _image_worker_program(_image_worker_body(preflighted_formats))
@@ -3253,12 +3163,11 @@ def inspect_images(images: List[tuple[bytes, str]], *, remote: bool = False) -> 
     """Validate (bytes, source) pairs; the sources only label errors."""
     if not images:
         return []
-    preflight, _ = _image_preflight()
     preflighted_formats: List[str] = []
     for img_bytes, source in images:
         try:
             # This check runs before even starting a native decoder process.
-            preflighted_formats.append(preflight(img_bytes))
+            preflighted_formats.append(_preflight_image(img_bytes))
         except ValueError as exc:
             raise ValueError(f"Invalid image {source!r}: {exc}") from exc
     try:
@@ -3553,6 +3462,9 @@ def _trim_card_text(value: Any, limit: int) -> str:
     return _grapheme_safe_prefix(value.strip(), limit)
 
 
+_ASCII_WHITESPACE_RUN = re.compile(r"[ \t\n\r\f]+")
+
+
 # Every <meta> key a link card reads; _card_metadata finds them in one pass.
 CARD_META_KEYS = ("og:title", "og:description", "description", "og:image")
 
@@ -3560,7 +3472,7 @@ CARD_META_KEYS = ("og:title", "og:description", "description", "og:image")
 def _attach_external_thumb(
     card: Dict[str, Any],
     pds_url: str,
-    access_token: str,
+    access_token: Union[str, Callable[[], str]],
     page_url: str,
     img_url: str,
 ) -> None:
@@ -3570,7 +3482,7 @@ def _attach_external_thumb(
         # Before urljoin, which takes ~85 ms to collapse a 1 MB "../../..".
         if len(img_url) > MAX_URL_LENGTH:
             raise ValueError(f"URL exceeds {MAX_URL_LENGTH} characters")
-        img_url = urljoin(page_url, img_url)
+        img_url = _join_url_reference(page_url, img_url)
         # As for a redirect: an HTTPS page's thumbnail is never fetched over
         # plain HTTP, where anyone on the path could choose the image that
         # gets uploaded and published.
@@ -3586,7 +3498,7 @@ def _attach_external_thumb(
         _check_assembly()
         card["thumb"] = upload_file(
             pds_url,
-            access_token,
+            access_token() if callable(access_token) else access_token,
             img_bytes,
             image_info["mimetype"],
         )
@@ -3611,80 +3523,12 @@ class _HeadBoundaryFound(Exception):
 # carry in a <meta>.
 MAX_PARSED_START_TAG_CHARS = 64 * 1024
 
-# html.parser finds the end of a start tag with this regex. Its backtracking
-# state grows about 200 bytes per attribute, all held until the match ends:
-# one 1 MB <meta> of short attributes held over 200 MB. Nothing after the
-# attribute loop can fail, so the engine never backtracks into an earlier
-# attribute; matching one attribute at a time therefore ends exactly where
-# the whole regex does, in constant memory. That is done only where the
-# installed html.parser uses exactly this pattern (the suite compares the
-# two); elsewhere the regex runs over a bounded window instead.
-_HTML_PARSER_START_TAG_END = r"""
-  <[a-zA-Z][^\t\n\r\f />\x00]*       # tag name
-  (?:[\s/]*                          # optional whitespace before attribute name
-    (?:(?<=['"\s/])[^\s/>][^\s/=>]*  # attribute name
-      (?:\s*=+\s*                    # value indicator
-        (?:'[^']*'                   # LITA-enclosed value
-          |"[^"]*"                   # LIT-enclosed value
-          |(?!['"])[^>\s]*           # bare value
-         )
-        \s*                          # possibly followed by a space
-       )?(?:\s|/(?!>))*
-     )*
-   )?
-  \s*                                # trailing whitespace
-"""
-_installed_start_tag_end = getattr(html.parser, "locatestarttagend_tolerant", None)
-EXACT_START_TAG_SCAN = (
-    _installed_start_tag_end is not None
-    and _installed_start_tag_end.pattern == _HTML_PARSER_START_TAG_END
-    and _installed_start_tag_end.flags == re.compile("", re.VERBOSE).flags
-)
-_START_TAG_NAME = re.compile(r"<[a-zA-Z][^\t\n\r\f />\x00]*")
-_START_TAG_LEAD = re.compile(r"[\s/]*")
-_START_TAG_ATTRIBUTE = re.compile(r"""
-    (?<=['"\s/])[^\s/>][^\s/=>]*
-    (?:\s*=+\s*(?:'[^']*'|"[^"]*"|(?!['"])[^>\s]*)\s*)?(?:\s|/(?!>))*
-""", re.VERBOSE)
-_TRAILING_SPACE = re.compile(r"\s*")
-
-
-# Possessive fast-path regex for ordinary, well-formed start tags: matches a
-# strict, unambiguous subset of _HTML_PARSER_START_TAG_END right up to ">" or
-# "/>" with zero backtracking state (O(1) memory even on huge tags). Unusual
-# or malformed tags fall through to the attribute-by-attribute loop below.
-_SIMPLE_START_TAG = re.compile(
-    r"""<[a-zA-Z][^\t\n\r\f />\x00]*+(?:(?:\s++[a-zA-Z0-9_:-]++(?:\s*+=\s*+(?:'[^']*+'|"[^"]*+"|(?!['">\s=])[^>\s]*+(?=\s|>)))?+)++\s*+(?=/?>)|[\s/]*+(?=>))"""
-)
-
 # Start tags whose attributes no head parser needs (excludes <title>/<textarea>
 # so Python 3.14's RCDATA_CONTENT_ELEMENTS escapable mode runs unchanged).
 _FAST_SKIP_START_TAG = re.compile(
     r"""<(?!(?:title|textarea)(?:[\t\n\r\f />]|$))([a-zA-Z][a-zA-Z0-9:-]*+)(?=[\t\n\r\f />])(?:\s++[a-zA-Z0-9_:-]++(?:\s*+=\s*+(?:'[^']*+'|"[^"]*+"|(?!['">\s=])[^>\s]*+(?=\s|>)))?+)*+\s*+(/?)>""",
     re.IGNORECASE,
 )
-
-
-def _start_tag_match_end(rawdata: str, i: int, limit: Optional[int] = None) -> int:
-    """Where html.parser's start-tag regex match at `i` ends, one attribute at a time.
-
-    With `limit`, gives up (returning a position past it) once the tag is
-    known to be longer than `limit`.
-    """
-    fast_end = len(rawdata) if limit is None else min(len(rawdata), i + limit + 2)
-    simple = _SIMPLE_START_TAG.match(rawdata, i, fast_end)
-    if simple is not None and (limit is None or simple.end() - i <= limit):
-        return simple.end()
-    name = _START_TAG_NAME.match(rawdata, i)
-    if name is None:
-        raise AssertionError("not a start tag")  # html.parser's own reaction
-    position = _START_TAG_LEAD.match(rawdata, name.end()).end()
-    while limit is None or position - i <= limit:
-        attribute = _START_TAG_ATTRIBUTE.match(rawdata, position)
-        if attribute is None or attribute.end() == position:
-            break
-        position = attribute.end()
-    return _TRAILING_SPACE.match(rawdata, position).end()
 
 
 class _HeadBoundaryParser(HTMLParser):
@@ -3707,26 +3551,14 @@ class _HeadBoundaryParser(HTMLParser):
         # tokenizing at a malformed reference such as "&#;" and never reaches
         # the </head> after it.
         super().__init__(convert_charrefs=True)
-        # Runs check_for_whole_start_tag on windows, for an unknown html.parser.
+        # Runs html.parser's own check_for_whole_start_tag on a window.
         self._window_parser: Optional[HTMLParser] = None
-        self._deadline: Optional[float] = None
-        self._deadline_subject: str = "Link card"
-        self._op_count = 0
-
-    def set_deadline(self, deadline: Optional[float], *, subject: str = "Link card") -> None:
-        self._deadline = deadline
-        self._deadline_subject = subject
+        self._deadline = _DOWNLOAD_DEADLINE.get()
 
     def _check_deadline(self) -> None:
         self._op_count += 1
-        if (
-            (self._op_count & 1023) == 0
-            and self._deadline is not None
-            and time.monotonic() >= self._deadline
-        ):
-            raise DeadlineExceeded(
-                f"{self._deadline_subject} timed out while parsing HTML"
-            )
+        if self._op_count & 1023 == 0 and self._deadline is not None:
+            _remaining_download_time(self._deadline, "parsing HTML")
 
     def reset(self) -> None:
         super().reset()
@@ -3735,33 +3567,16 @@ class _HeadBoundaryParser(HTMLParser):
         self._op_count = 0
 
     def check_for_whole_start_tag(self, i: int) -> int:
-        """html.parser's answer, found without its memory-hungry regex match."""
+        """html.parser's answer, over a window of MAX_PARSED_START_TAG_CHARS.
+
+        Its regex holds about 200 bytes per attribute until the match ends, so
+        a 1 MB tag of short attributes would hold over 200 MB. A tag still
+        open at the end of the window is treated as ending there
+        (parse_starttag then ends the head at it).
+        """
         checked = self._checked_start_tag
         if checked is not None and checked[0] == i:
             return checked[1]  # html.parser asking again for the tag just checked
-        if not EXACT_START_TAG_SCAN:
-            return self._windowed_start_tag_check(i)
-        # html.parser's own logic from here (Python 3.11 to 3.13).
-        rawdata = self.rawdata
-        j = _start_tag_match_end(rawdata, i, MAX_PARSED_START_TAG_CHARS)
-        if j - i > MAX_PARSED_START_TAG_CHARS:
-            return j  # longer than any real tag: parse_starttag ends the head here
-        # CPython's branches, without the ones it can never reach: the name
-        # matched, so j > i, and the match takes every "/" not before a ">".
-        following = rawdata[j:j + 1]
-        if following == ">":
-            return j + 1
-        if rawdata.startswith("/>", j):
-            return j + 2
-        if not following or following in "abcdefghijklmnopqrstuvwxyz=ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-            return -1  # end of input in or before an attribute value
-        return j
-
-    def _windowed_start_tag_check(self, i: int) -> int:
-        """For an html.parser this script does not know: its own check over a
-        window of at most MAX_PARSED_START_TAG_CHARS, so its regex stays
-        bounded; a tag still open at the end of the window is treated as
-        ending there (parse_starttag then ends the head at it)."""
         window = self.rawdata[i:i + MAX_PARSED_START_TAG_CHARS + 1]
         if self._window_parser is None:
             self._window_parser = HTMLParser()
@@ -3775,17 +3590,15 @@ class _HeadBoundaryParser(HTMLParser):
         return False
 
     def parse_starttag(self, i: int) -> int:
-        if self._deadline is not None:
-            self._check_deadline()
-        # Only known parser versions can use a simple match as the boundary.
-        # Otherwise ask the installed parser first and respect its exact end.
-        end = None if EXACT_START_TAG_SCAN else self.check_for_whole_start_tag(i)
+        self._check_deadline()
+        # The installed parser decides where the tag ends; the simple match
+        # below only skips listing attributes nobody reads.
+        end = self.check_for_whole_start_tag(i)
         limit = i + MAX_PARSED_START_TAG_CHARS
-        if (end is None or i < end <= limit) and not (
+        if i < end <= limit and not (
             self.rawdata[i + 1:i + 5].lower() == "meta" and self._wants_meta_attrs()
         ):
-            fast = (_FAST_SKIP_START_TAG.match(self.rawdata, i, limit) if end is None
-                    else _FAST_SKIP_START_TAG.fullmatch(self.rawdata, i, end))
+            fast = _FAST_SKIP_START_TAG.fullmatch(self.rawdata, i, end)
             if fast is not None:
                 tag = self.lasttag = fast.group(1).lower()
                 if fast.group(2):
@@ -3795,8 +3608,6 @@ class _HeadBoundaryParser(HTMLParser):
                     if tag in self.CDATA_CONTENT_ELEMENTS:
                         self.set_cdata_mode(tag)
                 return fast.end()
-        if end is None:
-            end = self.check_for_whole_start_tag(i)
         if (end if end >= 0 else len(self.rawdata)) > limit:
             self._stop()
         # html.parser's parse_starttag begins by asking the same question;
@@ -3808,16 +3619,13 @@ class _HeadBoundaryParser(HTMLParser):
             self._checked_start_tag = None
 
     def handle_data(self, data: str) -> None:
-        if self._deadline is not None:
-            self._check_deadline()
+        self._check_deadline()
 
     def handle_comment(self, data: str) -> None:
-        if self._deadline is not None:
-            self._check_deadline()
+        self._check_deadline()
 
     def handle_pi(self, data: str) -> None:
-        if self._deadline is not None:
-            self._check_deadline()
+        self._check_deadline()
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         if tag == "body":
@@ -3833,8 +3641,7 @@ class _HeadBoundaryParser(HTMLParser):
             self._stop()
 
     def handle_endtag(self, tag: str) -> None:
-        if self._deadline is not None:
-            self._check_deadline()
+        self._check_deadline()
         if tag == "head":
             self._stop()
 
@@ -3976,8 +3783,7 @@ class _CardMetadataParser(_HeadBoundaryParser):
         super().handle_endtag(tag)
 
     def handle_data(self, data: str) -> None:
-        if self._deadline is not None:
-            self._check_deadline()
+        self._check_deadline()
         # _in_title is only ever set together with a fresh _title list.
         # html.parser up to 3.13 hands the whole <title> over in one call;
         # 3.14 may split it at character references, so stop once it is full
@@ -4022,13 +3828,9 @@ class _CardMetadataParser(_HeadBoundaryParser):
 
 def _card_metadata(
     head_text: str,
-    *,
-    deadline: Optional[float] = None,
 ) -> tuple[Dict[str, str], str]:
     """Extract link-card properties and the fallback title."""
     parser = _CardMetadataParser()
-    if deadline is not None:
-        parser.set_deadline(deadline)
     try:
         parser.feed(head_text)
         parser.close()
@@ -4044,9 +3846,11 @@ def _card_metadata(
 def _external_card_metadata(url: str, meta: Dict[str, str], title: str) -> Dict[str, Any]:
     """Build the card text from _card_metadata's results."""
     description = meta["og:description"] or meta["description"]
+    # As browsers do: a title wrapped and indented in the source is one line.
+    title = _ASCII_WHITESPACE_RUN.sub(" ", meta["og:title"] or title)
     return {
         "uri": url,
-        "title": _trim_card_text(meta["og:title"] or title, MAX_EXTERNAL_TITLE_CHARS),
+        "title": _trim_card_text(title, MAX_EXTERNAL_TITLE_CHARS),
         "description": _trim_card_text(description, MAX_EXTERNAL_DESCRIPTION_CHARS),
     }
 
@@ -4109,15 +3913,6 @@ def _extract_meta_charset(attrs: Any) -> Optional[str]:
     return charset if charset and _non_wide_charset_codec(charset) is not None else None
 
 
-def _meta_charset(prefix: bytes) -> Optional[str]:
-    parser = _HeadOffsetParser()
-    try:
-        parser.feed(prefix.decode("latin-1"))
-    except _HeadBoundaryFound:
-        pass
-    return parser.meta_charset
-
-
 class _HeadPrefix:
     """Collect a page incrementally until its head is complete.
 
@@ -4154,9 +3949,6 @@ class _HeadPrefix:
             self._head = bytes(self._window)
             return True
         return False
-
-    def set_deadline(self, deadline: Optional[float], *, subject: str = "External download") -> None:
-        self._parser.set_deadline(deadline, subject=subject)
 
     @property
     def meta_charset(self) -> Optional[str]:
@@ -4328,11 +4120,11 @@ def _likely_japanese(head: bytes, codec: codecs.CodecInfo) -> bool:
 
 
 def _decode_html_head(
-    source: bytes | _HtmlHead,
+    source: _HtmlHead,
     content_type: Optional[str],
 ) -> str:
     """Decode a page head: BOM -> header -> <meta> -> UTF-8 -> XML/detector -> cp1252."""
-    head = source.data if isinstance(source, _HtmlHead) else source
+    head = source.data
     for mark, encoding in HTML_BYTE_ORDER_MARKS.items():
         if head.startswith(mark):
             return _decode_with(codecs.lookup(encoding), head, "replace") or ""
@@ -4345,9 +4137,8 @@ def _decode_html_head(
             return text
 
     prefix = head[:HTML_CHARSET_SNIFF_BYTES]
-    in_document = source.charset if isinstance(source, _HtmlHead) else _meta_charset(prefix)
     candidates: List[codecs.CodecInfo] = [] if header_codec is None else [header_codec]
-    for codec in (_non_wide_charset_codec(in_document), codecs.lookup("utf-8")):
+    for codec in (_non_wide_charset_codec(source.charset), codecs.lookup("utf-8")):
         if codec is not None and all(codec.name != seen.name for seen in candidates):
             candidates.append(codec)
 
@@ -4402,14 +4193,14 @@ def _decode_html_head(
 
 def _parse_embed_metadata(
     url: str,
-    head: bytes | _HtmlHead,
+    head: _HtmlHead,
     content_type: Optional[str],
 ) -> tuple[Dict[str, Any], str]:
     """Decode and extract link-card metadata within MAX_EMBED_PARSE_SECONDS."""
     with _network_deadline(MAX_EMBED_PARSE_SECONDS, subject="Link card") as parse_deadline:
         def parse() -> tuple[Dict[str, Any], str]:
             head_text = _decode_html_head(head, content_type)
-            meta, title = _card_metadata(head_text, deadline=parse_deadline)
+            meta, title = _card_metadata(head_text)
             return _external_card_metadata(url, meta, title), meta["og:image"]
 
         return _run_before_download_deadline(
@@ -4420,10 +4211,15 @@ def _parse_embed_metadata(
 
 
 def fetch_embed_url_card(
-    pds_url: str, access_token: str, url: str, *, allow_http_preview: bool = False
+    pds_url: str,
+    access_token: Union[str, Callable[[], str]],
+    url: str,
+    *,
+    allow_http_preview: bool = False,
 ) -> Dict:
+    """Build a link card; a callable `access_token` is called only to upload."""
     _api_url(pds_url, "com.atproto.repo.uploadBlob")
-    if not _is_bearer_token(access_token):
+    if not callable(access_token) and not _is_bearer_token(access_token):
         raise ValueError("Invalid access token")
     parsed = _parse_url(url)
     if parsed.query or parsed.fragment:
@@ -4444,7 +4240,9 @@ def fetch_embed_url_card(
         _RESOLVED_ADDRESSES.reset(token)
 
 
-def _fetch_embed_url_card(pds_url: str, access_token: str, url: str) -> Dict:
+def _fetch_embed_url_card(
+    pds_url: str, access_token: Union[str, Callable[[], str]], url: str
+) -> Dict:
     card: Dict[str, Any] = {"uri": url, "title": "", "description": ""}
     try:
         head, final_url, content_type = _safe_download(
@@ -4506,11 +4304,14 @@ def _build_post_record(args: argparse.Namespace) -> Dict:
 
 
 def _build_embed(
-    args: argparse.Namespace, access_token: str, prepared_images: Optional[List[PreparedImage]],
+    args: argparse.Namespace,
+    access_token: Callable[[], str],
+    prepared_images: Optional[List[PreparedImage]],
 ) -> Optional[Dict]:
+    """Build the embed; `access_token` waits for the login, so only uploads call it."""
     media: Optional[Callable[[], Dict]] = None
     if prepared_images is not None:
-        media = lambda: upload_images(args.pds_url, access_token, prepared_images)  # noqa: E731
+        media = lambda: upload_images(args.pds_url, access_token(), prepared_images)  # noqa: E731
     elif args.embed_url:
         def fetch_card() -> Dict:
             return fetch_embed_url_card(
@@ -4717,8 +4518,41 @@ def _image_embed_items(post: Dict) -> Optional[List[Dict]]:
     return embed["images"]
 
 
+def _blob_service_url(pds_url: str, session: Dict) -> str:
+    """The origin for original-image links, after checking its DNS answers.
+
+    Bluesky's login gateway can differ from the account's actual PDS. Prefer
+    the DID document's #atproto_pds endpoint (validated as a public HTTPS
+    origin); otherwise fall back to the operator-supplied upload PDS.
+    """
+    did = session.get("did")
+    document = session.get("didDoc")
+    if not isinstance(document, dict) or document.get("id") != did:
+        return pds_url
+    services = document.get("service", [])
+    allowed_ids = ("#atproto_pds", f"{did}#atproto_pds")
+    advertised: Optional[str] = None
+    for service in services if isinstance(services, list) else []:
+        if not isinstance(service, dict) or service.get("type") != "AtprotoPersonalDataServer":
+            continue
+        service_id = service.get("id")
+        if service_id is not None and service_id not in allowed_ids:
+            continue
+        endpoint = service.get("serviceEndpoint")
+        if not isinstance(endpoint, str):
+            continue
+        if service_id in allowed_ids:
+            advertised = endpoint
+            break
+        if advertised is None:
+            advertised = endpoint
+    # Bound DNS work even if the document advertises many services.
+    target = None if advertised is None else _blob_download_target(advertised)
+    return pds_url if target is None else target[0]
+
+
 def _original_image_urls(pds_url: str, session: Dict, post: Dict) -> List[str]:
-    """Build blob links after checking the advertised origin's DNS answers."""
+    """Build one blob link per attached image, in order."""
     images = _image_embed_items(post)
     if not images:
         return []
@@ -4726,34 +4560,7 @@ def _original_image_urls(pds_url: str, session: Dict, post: Dict) -> List[str]:
     did = session.get("did")
     if not _is_did(did):
         raise ValueError("Session has a missing or malformed did")
-
-    # Bluesky's login gateway can differ from the account's actual PDS.
-    # Prefer its DID document's #atproto_pds endpoint (validated as a public
-    # HTTPS origin); otherwise fall back to the operator-supplied upload PDS.
-    document = session.get("didDoc")
-    if isinstance(document, dict) and document.get("id") == did:
-        services = document.get("service", [])
-        allowed_ids = ("#atproto_pds", f"{did}#atproto_pds")
-        fallback_pds: Optional[str] = None
-        for service in services if isinstance(services, list) else []:
-            if not isinstance(service, dict) or service.get("type") != "AtprotoPersonalDataServer":
-                continue
-            service_id = service.get("id")
-            if service_id is not None and service_id not in allowed_ids:
-                continue
-            endpoint = service.get("serviceEndpoint")
-            if not isinstance(endpoint, str):
-                continue
-            if service_id in allowed_ids:
-                fallback_pds = endpoint
-                break
-            if fallback_pds is None:
-                fallback_pds = endpoint
-        # Bound DNS work even if the document advertises many services.
-        if fallback_pds is not None:
-            target = _blob_download_target(fallback_pds)
-            if target is not None:
-                pds_url = target[0]
+    pds_url = _blob_service_url(pds_url, session)
 
     urls: List[str] = []
     base_get_blob = _api_url(pds_url, "com.atproto.sync.getBlob")
@@ -4909,32 +4716,61 @@ def _post_validated(args: argparse.Namespace) -> None:
     pool = _ApiSessionPool()
     pool_token = _API_SESSION_POOL.set(pool)
     try:
-        session = bsky_login_session(args.pds_url, args.handle, args.password)
-        interrupted = False
-        try:
-            access_token = session["accessJwt"]
-            # The record's text-side lookups and the embed's are independent,
-            # so they run at once; a failure in the record side is reported
-            # first.
-            has_embed = bool(args.image or args.embed_url or args.embed_ref)
-            token = _ASSEMBLY_STOP.set(threading.Event())
+        session: Dict = {}
+        login_done = threading.Event()
+
+        def log_in() -> None:
+            # Never cancelled with its siblings: the PDS may already have opened
+            # the session, and only its reply holds the token that revokes it.
+            token = _ASSEMBLY_STOP.set(None)
             try:
-                post, embed = _run_concurrently([
-                    lambda: _build_post_record(args),
-                    (lambda: _build_embed(args, access_token, prepared)) if has_embed else None,
-                ])
+                session.update(bsky_login_session(args.pds_url, args.handle, args.password))
             finally:
                 _ASSEMBLY_STOP.reset(token)
-            del prepared  # Release local image bytes before publication.
-            if embed:
-                post["embed"] = embed
+                login_done.set()
 
+        def access_token() -> str:
+            """Wait for the login; every upload needs its token."""
+            login_done.wait()
+            _check_assembly()
+            if not session:
+                raise _AssemblyCancelled()  # log_in reports why
+            return session["accessJwt"]
+
+        def find_blob_host() -> None:
+            # Fills the address cache that the links below are built from.
+            access_token()
+            _blob_download_target(_blob_service_url(args.pds_url, session))
+
+        interrupted = False
+        try:
+            # Public lookups need no session, so they overlap the login, and
+            # one another. The earliest failure in this order is reported.
+            has_embed = bool(args.image or args.embed_url or args.embed_ref)
+            overlaps = bool(
+                has_embed
+                or getattr(args, "reply_to", None)
+                or parse_mentions(getattr(args, "text", None) or "")
+            )
+            if not overlaps:
+                log_in()  # A plain post has nothing to overlap: no threads.
+            token = _ASSEMBLY_STOP.set(threading.Event())
             addresses = _RESOLVED_ADDRESSES.set({})
             try:
+                _, post, embed, _ = _run_concurrently([
+                    log_in if overlaps else None,
+                    lambda: _build_post_record(args),
+                    (lambda: _build_embed(args, access_token, prepared)) if has_embed else None,
+                    find_blob_host if args.image else None,
+                ])
+                del prepared  # Release local image bytes before publication.
+                if embed:
+                    post["embed"] = embed
                 image_urls = _original_image_urls(args.pds_url, session, post)
                 curl_commands = _original_image_curl_commands(post, image_urls)
             finally:
                 _RESOLVED_ADDRESSES.reset(addresses)
+                _ASSEMBLY_STOP.reset(token)
             if getattr(args, "original_link_in_alt", False) and image_urls:
                 _append_original_links_to_alt(post, image_urls)
             link_in_post = bool(getattr(args, "original_link_in_post", False))
@@ -4945,7 +4781,7 @@ def _post_validated(args: argparse.Namespace) -> None:
             if args.verbose:
                 print(json.dumps(post, indent=2), file=sys.stderr)
             resp_body = _publish_post(
-                args.pds_url, access_token, session["did"], post, verbose=args.verbose
+                args.pds_url, session["accessJwt"], session["did"], post, verbose=args.verbose
             )
             try:
                 _write_receipt(resp_body, image_urls, curl_commands, link_in_post=link_in_post)
@@ -5222,7 +5058,31 @@ def _missing_content_usage(prog: str) -> tuple[str, ...]:
     )
 
 
+def _disable_crash_dumps() -> None:
+    """Best effort: keep the password and tokens out of a core file.
+
+    For main() only; a program that imports this module sets its own policy.
+    """
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, OSError, ValueError):
+        pass  # Windows has no core files
+    if sys.platform == "linux":
+        # The limit does not apply when the kernel pipes dumps to a handler
+        # such as systemd-coredump; a process that is not dumpable has none.
+        try:
+            import ctypes
+
+            pr_set_dumpable = 4
+            ctypes.CDLL(None).prctl(pr_set_dumpable, 0, 0, 0, 0)
+        except (ImportError, OSError, AttributeError):
+            pass
+
+
 def main():
+    _disable_crash_dumps()
     parser = argparse.ArgumentParser(
         allow_abbrev=False,
         description="Create a Bluesky post with optional facets, replies, and embeds",

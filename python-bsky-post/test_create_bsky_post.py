@@ -40,8 +40,77 @@ from unittest.mock import patch
 from PIL import Image, ImageFile
 
 # Exercise child-only functions directly without loading them in the posting module.
-_PREFLIGHTED_FORMATS = None
-exec(_IMAGE_PREFLIGHT_SOURCE + _IMAGE_DECODER_SOURCE, globals())
+_IMAGE_FORMATS = ["PNG"] * MAX_IMAGES_PER_POST
+exec(_IMAGE_DECODER_SOURCE, globals())
+
+
+def _inspect_decoded(img_bytes: bytes) -> Dict[str, Any]:
+    return _inspect_image_decoded(img_bytes, image_format=_preflight_image(img_bytes))
+
+
+@contextmanager
+def _download_scope(timeout: float = 30) -> Iterator[None]:
+    """The deadline every download and API call has, unless the test set one."""
+    if _DOWNLOAD_DEADLINE.get() is not None:
+        yield
+        return
+    with _network_deadline(timeout, subject="External download"):
+        yield
+
+
+@contextmanager
+def _opened(url: str, timeout: float = 30) -> Iterator[Any]:
+    with _download_scope(timeout), _open_pinned_response(url) as response:
+        yield response
+
+
+@contextmanager
+def _streamed(response: Any) -> Iterator[Any]:
+    """What a stand-in for _open_pinned_response or _open_api_response yields."""
+    if _ABANDONED_RESPONSE_CLEANUP.get() is not None:
+        yield response  # really opened by the script: its own scope applies
+        return
+    with _download_scope(), _streamed_response_scope(response, None):
+        yield response
+
+
+def _read_body(response: Any, max_bytes: int, **kwargs: Any) -> Any:
+    with _streamed(response):
+        return _read_response_body(response, max_bytes, **kwargs)
+
+
+def _read_json(response: Any, context: str) -> Dict:
+    with _streamed(response):
+        return _json_object(response, context)
+
+
+def _check_xrpc(response: Any, method: str, **kwargs: Any) -> None:
+    with _streamed(response):
+        _raise_for_xrpc(response, method, **kwargs)
+
+
+def _meta_charset(prefix: bytes) -> Optional[str]:
+    parser = _HeadOffsetParser()
+    try:
+        parser.feed(prefix.decode("latin-1"))
+    except _HeadBoundaryFound:
+        pass
+    return parser.meta_charset
+
+
+def _page_head(data: Any) -> Any:
+    """A page head as the download step hands it on, with its <meta> charset."""
+    if isinstance(data, _HtmlHead):
+        return data
+    return _HtmlHead(data, _meta_charset(data[:HTML_CHARSET_SNIFF_BYTES]))
+
+
+def _decode_head(data: bytes, content_type: Optional[str]) -> str:
+    return _decode_html_head(_page_head(data), content_type)
+
+
+def _parse_page(url: str, data: bytes, content_type: Optional[str]) -> Any:
+    return _parse_embed_metadata(url, _page_head(data), content_type)
 
 
 def _encode_image_batch(images: List[bytes]) -> bytes:
@@ -49,7 +118,8 @@ def _encode_image_batch(images: List[bytes]) -> bytes:
 
 
 def _public_url_addresses(url):
-    parsed, _, addresses = bsky._resolve_public_url(url)
+    with _download_scope():
+        parsed, _, addresses = bsky._resolve_public_url(url)
     return parsed, addresses
 
 
@@ -61,7 +131,7 @@ def _resolved(parsed, addresses):
 def _record_fixture(fetch):
     def response(_method, url, *, params, **kwargs):
         uri = "at://{repo}/{collection}/{rkey}".format(**params)
-        return contextlib.nullcontext(_FakeJsonResponse(200, fetch(url.split("/xrpc/")[0], uri)))
+        return _streamed(_FakeJsonResponse(200, fetch(url.split("/xrpc/")[0], uri)))
 
     with _patched_globals(_open_api_response=response):
         yield
@@ -636,20 +706,29 @@ def test_pinned_adapter_drops_the_dns_root_dot():
     # assert_hostname as given, and "example.com." matches no certificate.
     from urllib3.connection import _match_hostname
 
+    adapters: List[Any] = []
+
+    class Session(_FakeApiSession):
+        def mount(self, _prefix: str, adapter: Any) -> None:
+            adapters.append(adapter)
+
+        def get(self, _url: str, **_kwargs: Any) -> Any:
+            return _FakeRawResponse(200, b"")
+
     for host, expected in (
         ("example.com.", "example.com"),
         ("münchen.de.", "xn--mnchen-3ya.de"),
         ("example.com", "example.com"),
     ):
-        adapter = _PinnedHTTPSAdapter(host)
-        try:
-            pool_options = adapter.poolmanager.connection_pool_kw
+        with _patched_globals(
+            _resolve_public_url=lambda url: _resolved(urlparse(url), ["8.8.8.8"]),
+            _new_session=lambda: Session(None),
+        ), _opened(f"https://{host}/"):
+            pool_options = adapters[-1].poolmanager.connection_pool_kw
             _check_equal(pool_options["assert_hostname"], expected)
             _check_equal(pool_options["server_hostname"], expected)
             cert = {"subjectAltName": (("DNS", expected),)}
             _match_hostname(cert, pool_options["assert_hostname"])
-        finally:
-            adapter.close()
 
 
 def test_url_and_hostname_lengths_are_capped_before_use():
@@ -773,7 +852,8 @@ def test_idn_host_resolves_by_its_a_label():
 
     Passing the raw Unicode name to getaddrinfo would encode it with CPython's
     IDNA2003 codec, which disagrees with the IDNA2008/UTS46 encoding used for
-    SNI and assert_hostname on labels such as 'faß'.
+    SNI and assert_hostname (test_open_pinned_response_uses_validated_ip) on
+    labels such as 'faß'.
     """
     asked = []
 
@@ -784,20 +864,11 @@ def test_idn_host_resolves_by_its_a_label():
         ]
 
     with _patched_attr(socket, "getaddrinfo", recording_getaddrinfo):
-        parsed, addresses = _public_url_addresses("https://faß.example/x")
+        _, addresses = _public_url_addresses("https://faß.example/x")
 
     _check_equal(addresses, ["8.8.8.8"])
     expected = _ascii_hostname("faß.example")
     _check_equal(asked, [expected])
-
-    adapter = _PinnedHTTPSAdapter(parsed.hostname or "")
-    try:
-        _check_equal(
-            adapter.poolmanager.connection_pool_kw["assert_hostname"],
-            expected,
-        )
-    finally:
-        adapter.close()
 
 
 def test_open_pinned_response_uses_validated_ip():
@@ -830,8 +901,8 @@ def test_open_pinned_response_uses_validated_ip():
     # TLS and Host name the A-label of an internationalized host, and every
     # address tried sends the same one.
     for url, addresses, host in (
-        ("https://example.com:8443/path", ["8.8.8.8"], "example.com"),
-        ("https://faß.example:8443/path", ["8.8.8.8"], "xn--fa-hia.example"),
+        ("https://example.com:443/path", ["8.8.8.8"], "example.com"),
+        ("https://faß.example:443/path", ["8.8.8.8"], "xn--fa-hia.example"),
         ("https://faß.example/path", ["8.8.8.8", "8.8.4.4"], "xn--fa-hia.example"),
     ):
         sessions = []
@@ -852,7 +923,7 @@ def test_open_pinned_response_uses_validated_ip():
         with _patched_globals(_resolve_public_url=fake_resolver), _patched_globals(
             _NoRedirectSession=fake_session_factory
         ):
-            with _open_pinned_response(url, timeout=9) as response:
+            with _opened(url, timeout=9) as response:
                 _check(not response.closed)
 
         _check_equal(len(sessions), len(addresses))
@@ -867,12 +938,13 @@ def test_open_pinned_response_uses_validated_ip():
             options = tried.mounts[0][1].poolmanager.connection_pool_kw
             _check_equal(options["assert_hostname"], host)
             _check_equal(options["server_hostname"], host)
+        timeout = session.get_calls[0][1].pop("timeout")
+        _check(8 < timeout <= 9, f"the last address got {timeout} s")
         _check_equal(session.get_calls, [
             (
                 f"https://{addresses[-1]}{'' if port is None else f':{port}'}/path",
                 {
-                    "headers": {"Host": host if port is None else f"{host}:{port}"},
-                    "timeout": 9,
+                    "headers": {"Host": host},
                     "stream": True,
                     "allow_redirects": False,
                 },
@@ -900,12 +972,14 @@ def test_safe_download_redirect_returns_final_url():
     opened = []
 
     @contextmanager
-    def fake_open(url: str, timeout: int):
-        opened.append((url, timeout))
+    def fake_open(url: str):
+        opened.append((url, round(_DOWNLOAD_DEADLINE.get() - time.monotonic())))
         if url == "https://example.com/start":
-            yield FakeResponse(location="/new/page")
+            with _streamed(FakeResponse(location="/new/page")) as opened_response:
+                yield opened_response
         elif url == "https://example.com/new/page":
-            yield FakeResponse(body=b"finished")
+            with _streamed(FakeResponse(body=b"finished")) as opened_response:
+                yield opened_response
         else:
             raise AssertionError(f"unexpected URL: {url}")
 
@@ -944,9 +1018,10 @@ def test_safe_download_refuses_https_to_http_redirects():
         opened = []
 
         @contextmanager
-        def fake_open(url: str, _timeout: float, start=start, target=target):
+        def fake_open(url: str, start=start, target=target):
             opened.append(url)
-            yield FakeResponse(target if url == start else None)
+            with _streamed(FakeResponse(target if url == start else None)) as opened_response:
+                yield opened_response
 
         with _patched_globals(_open_pinned_response=fake_open):
             if allowed:
@@ -1063,7 +1138,7 @@ def test_low_severity_hardening_batch():
     # Refused header values are quoted only in part.
     with _check_raises(ValueError, "an undecodable encoding was read") as _:
         try:
-            _read_response_body(_FakeRawResponse(200, b"x", {"Content-Encoding": "z" * 100_000}), 100)
+            _read_body(_FakeRawResponse(200, b"x", {"Content-Encoding": "z" * 100_000}), 100)
         except ValueError as exc:
             _check(len(str(exc)) < 2 * MAX_ECHOED_HEADER_CHARS, str(len(str(exc))))
             raise
@@ -1076,8 +1151,9 @@ def test_low_severity_hardening_batch():
             return None
 
     @contextmanager
-    def fake_open(_url: str, _timeout: float) -> Iterator[Any]:
-        yield Page()
+    def fake_open(_url: str) -> Iterator[Any]:
+        with _streamed(Page()) as opened_response:
+            yield opened_response
 
     with _patched_globals(_open_pinned_response=fake_open):
         try:
@@ -1091,10 +1167,10 @@ def test_low_severity_hardening_batch():
     # aliases cannot make ASCII markup decode as CJK.
     for label in ("utf-16", "utf16", "u16", "utf_16le", "UTF-16BE", "utf32", "u32", "utf_32_le"):
         head = f'<meta charset="{label}"><title>caf\u00e9</title>'.encode()
-        _check("<title>caf\u00e9</title>" in _decode_html_head(head, None), label)
+        _check("<title>caf\u00e9</title>" in _decode_head(head, None), label)
     # A server's own UTF-16 header is still honoured.
     utf16 = "<title>x</title>".encode("utf-16-le")
-    _check_equal(_decode_html_head(utf16, "text/html; charset=utf-16le"), "<title>x</title>")
+    _check_equal(_decode_head(utf16, "text/html; charset=utf-16le"), "<title>x</title>")
 
     # Windows' locale-dependent code pages are no page's charset.
     real_lookup = codecs.lookup
@@ -1453,7 +1529,7 @@ def test_pinned_response_reuses_context_only_after_clean_close():
     with _patched_globals(_PINNED_SSL_CONTEXTS=pool, _resolve_public_url=addresses):
         # A refused first address and a clean finish: one context throughout.
         with _patched_globals(_new_session=opener(refused, lambda: ok)):
-            with _open_pinned_response("https://example.com/", 5) as response:
+            with _opened("https://example.com/", 5) as response:
                 _check(response is ok, "the second address was not used")
         _check_equal([session.closed for session in sessions], [True, True])
         first, second = (_adapter_context(session.adapter) for session in sessions)
@@ -1465,7 +1541,7 @@ def test_pinned_response_reuses_context_only_after_clean_close():
         with _patched_globals(_new_session=opener(stalled)), \
                 _network_deadline(0.2, subject="External download"):
             with _check_raises(DeadlineExceeded, "a stalled connect was not abandoned"):
-                with _open_pinned_response("https://example.com/", 5):
+                with _opened("https://example.com/", 5):
                     pass
         abandoned = _adapter_context(sessions[0].adapter)
         _check(abandoned is first, "the idle context was not leased")
@@ -1479,7 +1555,7 @@ def test_pinned_response_reuses_context_only_after_clean_close():
         # A body read abandoned inside the block: also kept out.
         sessions.clear()
         with _patched_globals(_new_session=opener(lambda: ok)):
-            with _open_pinned_response("https://example.com/", 5):
+            with _opened("https://example.com/", 5):
                 _ABANDONED_RESPONSE_CLEANUP.get().hand_off()
         _check(not sessions[0].closed, "an abandoned body's Session was closed")
         _check_equal(pool._idle.get(_requests_ca_bundle()), [])
@@ -1540,7 +1616,9 @@ def test_pinned_connect_timeout_leaves_time_for_other_addresses():
             pass
 
         def get(self, url, **kwargs):
-            timeouts.append(kwargs["timeout"])
+            timeout = kwargs["timeout"]
+            timeouts.append(tuple(round(t, 1) for t in timeout) if isinstance(timeout, tuple)
+                            else round(timeout, 1))
             raise requests.ConnectTimeout("no answer")
 
         def close(self):
@@ -1551,7 +1629,7 @@ def test_pinned_connect_timeout_leaves_time_for_other_addresses():
         _new_session=FakeSession,
         _resolve_public_url=lambda url: _resolved(urlparse(url), addresses),
     ), _check_raises(requests.RequestException, "expected every address to fail"):
-        with _open_pinned_response("https://example.com/", 10):
+        with _opened("https://example.com/", 10):
             pass
     _check_equal(timeouts, [(DOWNLOAD_CONNECT_ATTEMPT_SECONDS, 10),
                             (DOWNLOAD_CONNECT_ATTEMPT_SECONDS, 10), 10])
@@ -1560,7 +1638,7 @@ def test_pinned_connect_timeout_leaves_time_for_other_addresses():
         _new_session=FakeSession,
         _resolve_public_url=lambda url: _resolved(urlparse(url), addresses[:1]),
     ), _check_raises(requests.RequestException, "expected the address to fail"):
-        with _open_pinned_response("https://example.com/", 10):
+        with _opened("https://example.com/", 10):
             pass
     _check_equal(timeouts, [10])
     # Never more than an even share of the remaining time: four addresses and
@@ -1572,7 +1650,7 @@ def test_pinned_connect_timeout_leaves_time_for_other_addresses():
             _new_session=FakeSession,
             _resolve_public_url=lambda url, found=found: _resolved(urlparse(url), found),
         ), _check_raises(requests.RequestException, "expected every address to fail"):
-            with _open_pinned_response("https://example.com/", budget):
+            with _opened("https://example.com/", budget):
                 pass
         _check_equal([t[0] for t in timeouts[:-1]], expected)
         _check_equal(timeouts[-1], budget)
@@ -1676,9 +1754,10 @@ def test_safe_download_follows_only_redirect_statuses():
         hops: List[str] = []
 
         @contextmanager
-        def fake_open(url: str, _timeout: float):
+        def fake_open(url: str):
             hops.append(url)
-            yield first if len(hops) == 1 else FakeResponse(200, {"Content-Type": "text/html"})
+            with _streamed(first if len(hops) == 1 else FakeResponse(200, {"Content-Type": "text/html"})) as opened_response:
+                yield opened_response
 
         with _patched_globals(
             _open_pinned_response=fake_open, _read_response_body=lambda resp, _n, **_k: resp.body
@@ -1719,11 +1798,12 @@ def test_safe_download_redirect_limit():
     hops = []
 
     @contextmanager
-    def fake_open(url: str, _timeout: float):
+    def fake_open(url: str):
         # Always a fresh target, so the redirect *limit* is what trips, not the
         # loop detector.
         hops.append(url)
-        yield FakeResponse(f"/hop{len(hops)}")
+        with _streamed(FakeResponse(f"/hop{len(hops)}")) as opened_response:
+            yield opened_response
 
     with _patched_globals(_open_pinned_response=fake_open), _check_raises(
         ValueError,
@@ -1806,8 +1886,8 @@ def test_embed_thumbnail_uses_final_page_url():
 
     def fake_download(_url: str, _max_bytes: int, **_kwargs):
         return (
-            b'<html><head><meta property="og:image" content="../thumb.png">'
-            b'<meta property="og:title" content="Title"></head></html>',
+            _page_head(b'<html><head><meta property="og:image" content="../thumb.png">'
+                       b'<meta property="og:title" content="Title"></head></html>'),
             "https://cdn.example/articles/current/page.html",
             "text/html; charset=utf-8",
         )
@@ -2004,7 +2084,7 @@ def test_inspect_image_opens_once_unless_the_plugin_verifies():
 
     with _patched_attr(Image, "open", counting_open):
         for image_format, data in images.items():
-            _inspect_image_decoded(data)
+            _inspect_decoded(data)
     _check_equal(opened, ["JPEG", "PNG", "PNG", "GIF", "WEBP"])
 
     # A format whose plugin gains a real verify() gets the verify pass too.
@@ -2016,7 +2096,7 @@ def test_inspect_image_opens_once_unless_the_plugin_verifies():
     with _patched_attr(JpegImagePlugin.JpegImageFile, "verify", failing_verify):
         with _check_raises(SyntaxError, "a plugin's own verify() was skipped",
                            contains="broken JPEG container"):
-            _inspect_image_decoded(images["JPEG"])
+            _inspect_decoded(images["JPEG"])
 
 
 def _raw_gif(frames: int, canvas: tuple[int, int] = (1, 1)) -> bytes:
@@ -2107,12 +2187,12 @@ def test_oversized_animation_refused_before_any_frame_decodes():
     with _patched_attr(ImageFile.ImageFile, "load", counting_load):
         for image_format, data in animations.items():
             with patch.dict(globals(), MAX_IMAGE_DECODED_PIXELS=4 * 3 * 3):
-                _check_equal(_inspect_image_decoded(data)["width"], 4)
+                _check_equal(_inspect_decoded(data)["width"], 4)
             loads.clear()
             with patch.dict(globals(), MAX_IMAGE_DECODED_PIXELS=4 * 3 * 3 - 1):
                 with _check_raises(ValueError, f"oversized {image_format} animation accepted",
                                    contains="decoded-pixel limit"):
-                    _inspect_image_decoded(data)
+                    _inspect_decoded(data)
             _check_equal(loads, [])
 
 
@@ -2180,7 +2260,7 @@ def test_inspect_image_animation_budgets():
     with patch.dict(globals(), MAX_IMAGE_DECODED_PIXELS=12), _check_raises(
         ValueError, "animation exceeded its decoded-pixel budget", contains="decoded-pixel limit"
     ):
-        _inspect_image_decoded(animated)
+        _inspect_decoded(animated)
 
     buf = io.BytesIO()
     repeated = [frames[index % 2] for index in range(MAX_IMAGE_FRAMES + 1)]
@@ -2339,10 +2419,8 @@ def test_image_worker_limits_never_loosen_or_break_on_macos():
 
 
 _IMAGE_WORKER_FUNCTIONS = (
-    "_validate_image_dimensions", "_preflight_webp_dimensions", "_preflight_png",
-    "_gif_image_count_exceeds", "_preflight_image",
-    "_inspect_image_decoded", "_read_image_batch", "_worker_error_text",
-    "_image_worker_main",
+    "_validate_image_dimensions", "_inspect_image_decoded", "_read_image_batch",
+    "_worker_error_text", "_image_worker_main",
 )
 
 
@@ -2351,8 +2429,8 @@ def test_image_worker_program_is_self_contained():
     import builtins
     import dis
 
-    body = _image_worker_body()
-    module = compile(_image_worker_program(), "<image worker>", "exec")
+    body = _image_worker_body(["PNG"])
+    module = compile(_image_worker_program(_image_worker_body(["PNG"])), "<image worker>", "exec")
     defined = set(dir(builtins))
     for instruction in dis.get_instructions(module):
         if instruction.opname in ("STORE_NAME", "IMPORT_NAME", "IMPORT_FROM"):
@@ -2370,13 +2448,15 @@ def test_image_worker_program_is_self_contained():
     _check_equal(missing, [])
     for name in _IMAGE_WORKER_FUNCTIONS:
         _check(f"def {name}(" in body, f"{name} missing from the worker")
+    # The header checks have run in the parent by then; they are not sent.
+    _check("_preflight" not in body, "the worker carries the parent's preflight")
 
     # Run it: only the decoder's imports are loaded, never the posting stack.
     png = io.BytesIO()
     Image.new("RGB", (2, 3)).save(png, format="PNG")
     probe = body.replace(
         "\n_image_worker_main()\n",
-        f"\n_inspect_image_decoded({png.getvalue()!r})"
+        f"\n_inspect_image_decoded({png.getvalue()!r}, image_format='PNG')"
         "\nprint(json.dumps(sorted(sys.modules)))\n",
     )
     import_paths = [str(Path(entry).resolve()) for entry in sys.path if entry]
@@ -2399,11 +2479,11 @@ def test_image_worker_loads_only_the_accepted_format_plugins():
     for image_format in ("JPEG", "PNG", "GIF", "WEBP"):
         buf = io.BytesIO()
         Image.new("RGB", (4, 3), "red").save(buf, format=image_format)
-        images.append(buf.getvalue())
-    probe = _image_worker_body().replace(
+        images.append((image_format, buf.getvalue()))
+    probe = _image_worker_body(["PNG"]).replace(
         "\n_image_worker_main()\n",
-        f"\nfor data in {images!r}:\n"
-        "    _inspect_image_decoded(data)\n"
+        f"\nfor image_format, data in {images!r}:\n"
+        "    _inspect_image_decoded(data, image_format=image_format)\n"
         "from PIL import Image\n"
         "print(json.dumps([Image._initialized, sorted(sys.modules)]))\n",
     )
@@ -2436,8 +2516,8 @@ def test_inspect_image_decoded_refuses_unregistered_format_without_init():
             _patched_attr(importlib, "import_module", lambda name: None):
         with _check_raises(ValueError, "an unregistered format was decoded",
                            contains="cannot decode WEBP"):
-            _inspect_image_decoded(buf.getvalue())
-    _check_equal(_inspect_image_decoded(buf.getvalue())["mimetype"], "image/webp")
+            _inspect_decoded(buf.getvalue())
+    _check_equal(_inspect_decoded(buf.getvalue())["mimetype"], "image/webp")
 
 
 def test_script_import_skips_single_use_modules():
@@ -2629,12 +2709,12 @@ def test_gif_frame_canvas_is_bounded_by_the_pixel_limit():
         _check(16385 * 4000 > MAX_IMAGE_PIXELS)
     # In the worker, the same seek is refused, and nothing near the canvas's
     # 250 MiB is ever allocated.
-    probe = _image_worker_body().replace(
+    probe = _image_worker_body(["PNG"]).replace(
         "\n_image_worker_main()\n",
         "\nimport resource\n"
         "before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "try:\n"
-        f"    _inspect_image_decoded({bomb!r})\n"
+        f"    _inspect_image_decoded({bomb!r}, image_format='GIF')\n"
         "    outcome = 'accepted'\n"
         "except Exception as exc:\n"
         "    outcome = _worker_error_text(exc)\n"
@@ -2794,17 +2874,17 @@ def test_read_response_body_limits():
             yield from self._chunks
 
     _check_equal(
-        _read_response_body(FakeResponse([b"ab", b"", b"cd"]), 4),
+        _read_body(FakeResponse([b"ab", b"", b"cd"]), 4),
         b"abcd",
     )
     with _check_raises(ValueError, "expected declared oversized response to fail"):
-        _read_response_body(FakeResponse([b"abc"], " 5 "), 4)
+        _read_body(FakeResponse([b"abc"], " 5 "), 4)
     with _check_raises(ValueError, "expected streamed oversized response to fail"):
-        _read_response_body(FakeResponse([b"ab", b"cde"]), 4)
+        _read_body(FakeResponse([b"ab", b"cde"]), 4)
     with _check_raises(ValueError, "expected a negative length to fail", contains="negative"):
-        _read_response_body(FakeResponse([b"ab"], "-1"), 4)
+        _read_body(FakeResponse([b"ab"], "-1"), 4)
     # A malformed length declares nothing; the streamed cap still applies.
-    _check_equal(_read_response_body(FakeResponse([b"ab"], "2x"), 4), b"ab")
+    _check_equal(_read_body(FakeResponse([b"ab"], "2x"), 4), b"ab")
 
 
 def test_read_response_body_content_encodings():
@@ -2822,24 +2902,24 @@ def test_read_response_body_content_encodings():
     # accounting independently from the real-decoder regression below.
     with _patched_globals(_urllib3_has_bounded_decoding=lambda: True):
         for encoding in ("", "identity", "gzip", "GZIP", "x-gzip", "deflate"):
-            _check_equal(_read_response_body(FakeResponse(encoding), 16), b"decoded")
+            _check_equal(_read_body(FakeResponse(encoding), 16), b"decoded")
         # urllib3 picks its decoder from the lower-cased but unstripped value,
         # so a padded coding would get no decoder: refuse it rather than pass
         # compressed bytes on as if they were decoded.
         for encoding in ("gzip ", " deflate ", "x-gzip\t", "identity "):
             with _check_raises(ValueError, f"expected padded coding {encoding!r} to fail"):
-                _read_response_body(FakeResponse(encoding), 16)
+                _read_body(FakeResponse(encoding), 16)
 
         # Content-Length describes encoded bytes, not decoded bytes.
-        _check_equal(_read_response_body(FakeResponse("gzip", "999999"), 16), b"decoded")
+        _check_equal(_read_body(FakeResponse("gzip", "999999"), 16), b"decoded")
         with _check_raises(ValueError, "expected declared oversized identity body to fail"):
-            _read_response_body(FakeResponse("identity", "999999"), 16)
+            _read_body(FakeResponse("identity", "999999"), 16)
         with _check_raises(ValueError, "expected oversized decoded body to fail"):
-            _read_response_body(FakeResponse("gzip"), 3)
+            _read_body(FakeResponse("gzip"), 3)
 
     # Anything urllib3 cannot unwrap would reach the parser still encoded.
     with _check_raises(ValueError, "expected undecodable Content-Encoding to fail"):
-        _read_response_body(FakeResponse("br-unsupported"), 16)
+        _read_body(FakeResponse("br-unsupported"), 16)
 
 
 def test_get_reply_refs_reuses_root_ref():
@@ -2980,7 +3060,7 @@ def test_charset_label_with_a_nul_is_skipped():
         ("<title>Té</title>".encode(), 'text/html; charset="koi8-r\x00"'),
     ):
         # The label is ignored, so the head decodes as the UTF-8 it is.
-        _check_equal(_decode_html_head(head, content_type)[-len("Té</title>"):], "Té</title>")
+        _check_equal(_decode_head(head, content_type)[-len("Té</title>"):], "Té</title>")
 
 
 def test_meta_contents_matches_the_per_key_rules_in_one_pass():
@@ -3037,19 +3117,19 @@ def test_card_parse_streams_without_building_a_tree():
             + b"<noscript><meta property='og:title' content='Nested OG'></noscript>"
             + b"<div><meta name='description' content='Nested desc'></div>"
             + b"<meta property='og:image' content=' /i.png '></head><body><p>x</p>")
-    card, image = _parse_embed_metadata("https://example.com/", page, "text/html")
+    card, image = _parse_page("https://example.com/", page, "text/html")
     _check_equal((card["title"], card["description"], image), ("Nested OG", "Nested desc", "/i.png"))
     # <title> is raw text with character references, as browsers read it:
     # markup inside it is part of the title, not elements.
     page = b"<head><title> An <span>article</span> &amp; &#x263A; title</title>" + b"<a>x</a>" * 50 + b"</head>"
-    card, _ = _parse_embed_metadata("https://example.com/", page, "text/html")
+    card, _ = _parse_page("https://example.com/", page, "text/html")
     _check_equal(card["title"], "An <span>article</span> & \u263a title")
     # Neither a title full of tags nor one huge <meta> costs memory to match.
     for head in (b"<title>" + b"<a>" * 300_000, b"<meta " + b"a=b " * 100_000 + b">"):
         tracemalloc.start()
         try:
             started = tracemalloc.get_traced_memory()[0]
-            _parse_embed_metadata("https://example.com/", head, "text/html")
+            _parse_page("https://example.com/", head, "text/html")
             peak = tracemalloc.get_traced_memory()[1] - started
         finally:
             tracemalloc.stop()
@@ -3066,11 +3146,9 @@ def test_oversized_start_tag_ends_the_head():
     import tracemalloc
 
     _check_equal(MAX_PARSED_START_TAG_CHARS, 64 * 1024)
-    # On the html.parser this was written against, the start-tag scan is
-    # html.parser's own regex match, attribute by attribute, on any markup.
+    # The answer is html.parser's own, on any markup.
     import random
 
-    _check(EXACT_START_TAG_SCAN or sys.version_info >= (3, 14), "html.parser's start-tag regex changed")
     rng = random.Random(8)
     pieces = ["a", "=", " ", '"', "'", ">", "/", "x=1", ' b=">"', " c = '>'", "\n", "<", "&amp;",
               "\t", "==", "/>", "\x00", "é", "a b"]
@@ -3082,31 +3160,16 @@ def test_oversized_start_tag_ends_the_head():
                 + rng.choice(("", ">", "/>", " x", "'", '"', "/")))
         plain.rawdata = ours.rawdata = text
         _check_equal((text[:60], ours.check_for_whole_start_tag(0)), (text[:60], plain.check_for_whole_start_tag(0)))
-        if EXACT_START_TAG_SCAN:
-            _check_equal(_start_tag_match_end(text, 0),
-                         html.parser.locatestarttagend_tolerant.match(text, 0).end())
     # And it gives up on a tag once it is past the limit.
     huge = "<meta " + "a=b " * 250_000 + ">"
     started = time.monotonic()
-    _check(_start_tag_match_end(huge, 0, MAX_PARSED_START_TAG_CHARS) - 1 > MAX_PARSED_START_TAG_CHARS,
-           "the limit was not reported")
-    _check(time.monotonic() - started < 0.5, "the scan did not stop at the limit")
-    matched = [0]
-
-    class CountingAttribute:
-        def match(self, *args: Any) -> Any:
-            matched[0] += 1
-            return _START_TAG_ATTRIBUTE.match(*args)
-
     ours.rawdata = huge
-    with _patched_globals(_START_TAG_ATTRIBUTE=CountingAttribute()):
-        _check(ours.check_for_whole_start_tag(0) > MAX_PARSED_START_TAG_CHARS, "an over-long tag was not reported")
-    # Each "a=b " is four characters: no more were matched than fit the limit.
-    _check(matched[0] <= MAX_PARSED_START_TAG_CHARS // 4 + 2, f"{matched[0]} attributes scanned")
+    _check(ours.check_for_whole_start_tag(0) > MAX_PARSED_START_TAG_CHARS, "an over-long tag was not reported")
+    _check(time.monotonic() - started < 0.5, "the scan did not stop at the limit")
     before = b"<head><title>T</title><meta property='og:description' content='kept'>"
     # Long but plausible: still read in full.
     fits = b"<meta property='og:title' content='" + b"x" * (MAX_PARSED_START_TAG_CHARS - 100) + b"'>"
-    card, _ = _parse_embed_metadata("https://example.com/", before + fits + b"</head>", "text/html")
+    card, _ = _parse_page("https://example.com/", before + fits + b"</head>", "text/html")
     _check_equal(card["title"], "x" * MAX_EXTERNAL_TITLE_CHARS)
     # A tag longer than any real one ends the head where it starts: what
     # follows (here a spoofed title, then the body) is never read.
@@ -3120,8 +3183,8 @@ def test_oversized_start_tag_ends_the_head():
         response = _ChunkedHtmlResponse([page[i:i + 4096] for i in range(0, len(page), 4096)])
         tracemalloc.start()
         try:
-            head = _read_response_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True)
-            card, _ = _parse_embed_metadata("https://example.com/", page, "text/html")
+            head = _read_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True)
+            card, _ = _parse_page("https://example.com/", page, "text/html")
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
@@ -3130,33 +3193,36 @@ def test_oversized_start_tag_ends_the_head():
         _check(peak < 32 * 2**20, f"{peak / 2**20:.0f} MiB peak for a {len(huge)}-byte tag")
 
 
-def test_start_tag_window_fallback_for_other_html_parsers():
-    """Where html.parser's regex is not the known one, its own check runs over
-    a bounded window: right for real tags, and a tag past the limit ends the head."""
+def test_start_tags_are_checked_over_a_bounded_window():
+    """html.parser's own check runs over a bounded window: right for real tags,
+    and a tag past the limit ends the head."""
     import html.parser
 
     plain = html.parser.HTMLParser()
-    with _patched_globals(EXACT_START_TAG_SCAN=False):
-        ours = _HeadBoundaryParser()
-        for text in ("<a>", "<meta charset=utf-8>", "<a b='x>y' c=\"d\"/>", "<a b=", "<a b", "<a/",
-                     "<img src=x alt='" + "y" * 60_000 + "'>"):
-            plain.rawdata = ours.rawdata = text
-            _check_equal((text[:30], ours.check_for_whole_start_tag(0)),
-                         (text[:30], plain.check_for_whole_start_tag(0)))
-        before = b"<head><title>T</title>"
-        import tracemalloc
+    ours = _HeadBoundaryParser()
+    for text in ("<a>", "<meta charset=utf-8>", "<a b='x>y' c=\"d\"/>", "<a b=", "<a b", "<a/",
+                 "<link rel=canonical href=https://cdn.example.com/a/b?x=1&y=2>",
+                 "<meta property=og:image content=https://cdn.example.com/img.jpg/>", "<title/>", "<br />",
+                 '<meta a=="1 >" b="2">', "<div==/> rest", "<meta a=b=c>", "<meta / property=og:title content=hi>",
+                 '<a href="foo>bar' + "z" * 700 + '" data-y="1">', '<a href="' + "x" * 700,
+                 "<img src=x alt='" + "y" * 60_000 + "'>"):
+        plain.rawdata = ours.rawdata = text
+        _check_equal((text[:30], ours.check_for_whole_start_tag(0)),
+                     (text[:30], plain.check_for_whole_start_tag(0)))
+    before = b"<head><title>T</title>"
+    import tracemalloc
 
-        for huge in (b"<meta " + b"a=b " * 50_000 + b">", b"<meta content='" + b"y" * 100_000 + b"'>"):
-            page = before + huge + b"<meta property='og:title' content='spoof'></head>"
-            tracemalloc.start()
-            try:
-                _check_equal(_html_head_bytes(page), before)
-                card, _ = _parse_embed_metadata("https://example.com/", page, "text/html")
-                peak = tracemalloc.get_traced_memory()[1]
-            finally:
-                tracemalloc.stop()
-            _check_equal(card["title"], "T")
-            _check(peak < 32 * 2**20, f"window fallback peaked at {peak / 2**20:.0f} MiB")
+    for huge in (b"<meta " + b"a=b " * 50_000 + b">", b"<meta content='" + b"y" * 100_000 + b"'>"):
+        page = before + huge + b"<meta property='og:title' content='spoof'></head>"
+        tracemalloc.start()
+        try:
+            _check_equal(_html_head_bytes(page), before)
+            card, _ = _parse_page("https://example.com/", page, "text/html")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        _check_equal(card["title"], "T")
+        _check(peak < 32 * 2**20, f"window check peaked at {peak / 2**20:.0f} MiB")
 
 
 def test_decode_html_head_order_and_fallthrough():
@@ -3187,14 +3253,14 @@ def test_decode_html_head_order_and_fallthrough():
         # A character cut off by the 1 MB cap is dropped, not fatal.
         (cafe.encode() + "é".encode()[:1], "text/html; charset=utf-8", cafe),
     ):
-        _check_equal(_decode_html_head(page, content_type), expected)
+        _check_equal(_decode_head(page, content_type), expected)
     # A wrong label falls through to the guess rather than producing
     # replacement characters (which single-byte charset is the detector's call).
-    decoded = _decode_html_head(latin, "text/html; charset=utf-8")
+    decoded = _decode_head(latin, "text/html; charset=utf-8")
     _check("\ufffd" not in decoded, decoded)
     _check_single_byte_decode(latin, decoded)
     # Undecodable by every candidate: windows-1252 with replacements.
-    _check_equal(_decode_html_head(b"a\x81b", "text/html; charset=utf-8"), "a\ufffdb")
+    _check_equal(_decode_head(b"a\x81b", "text/html; charset=utf-8"), "a\ufffdb")
 
 
 def test_decode_html_head_keeps_a_right_label_despite_stray_bytes():
@@ -3208,26 +3274,26 @@ def test_decode_html_head_keeps_a_right_label_despite_stray_bytes():
         (b'<meta charset="utf-8">' + dirty, "text/html"),
         (dirty, "text/html"),
     ):
-        card, _ = _parse_embed_metadata("https://example.com/", page, content_type)
+        card, _ = _parse_page("https://example.com/", page, content_type)
         _check_equal((content_type, card["title"]), (content_type, title))
     # Even where windows-1252 would strictly "decode" the bytes.
     page = "<head><title>Café — crème</title>".encode() + b"<!-- \x92 --></head>"
     page.decode("cp1252")  # the premise: strict windows-1252 accepts these bytes
-    card, _ = _parse_embed_metadata("https://example.com/", page, "text/html; charset=utf-8")
+    card, _ = _parse_page("https://example.com/", page, "text/html; charset=utf-8")
     _check_equal(card["title"], "Café — crème")
     # Any declared charset, not only UTF-8.
     page = "<head><title>日本語のタイトル</title>".encode("shift_jis") + b"<!-- \xa0\xff --></head>"
-    card, _ = _parse_embed_metadata("https://example.com/", page, "text/html; charset=shift_jis")
+    card, _ = _parse_page("https://example.com/", page, "text/html; charset=shift_jis")
     _check_equal(card["title"], "日本語のタイトル")
     # A label that is wrong for the whole page still falls through to the guess.
     page = "<head><title>Café crème brûlée à la carte</title></head>".encode("latin-1")
-    card, _ = _parse_embed_metadata("https://example.com/", page, "text/html; charset=utf-8")
+    card, _ = _parse_page("https://example.com/", page, "text/html; charset=utf-8")
     _check_equal(card["title"], "Café crème brûlée à la carte")
 
     # A UTF-16 <meta> label stays ignored when the guess gets its turn.
     page = b"<meta charset=utf-16le><title>caf\xe9 cr\xe8me</title>"
     _check_equal(len(page) % 2, 0)  # so UTF-16 would decode it without error
-    _check_single_byte_decode(page, _decode_html_head(page, "text/html"))
+    _check_single_byte_decode(page, _decode_head(page, "text/html"))
     _check(_mostly_decodes("Café — 東\ufffd"), "one replacement among four was refused")
     _check(not _mostly_decodes("Caf\ufffd cr\ufffdme"), "all-replacement text was accepted")
     _check(not _mostly_decodes("caf\ufffd \u00e9"), "an even split was accepted")
@@ -3247,7 +3313,7 @@ def test_meta_charset_is_found_anywhere_in_the_sniff_prefix():
         page = (b"<html><head><script>" + b"// x\n" * 1000 + b"</script><meta charset='"
                 + encoding.encode() + b"'><title>" + text.encode(encoding) + b"</title></head>")
         _check(page.index(b"<meta") > 4096, "the <meta> is not past bs4's default window")
-        card, _ = _parse_embed_metadata("https://example.com/", page, "text/html")
+        card, _ = _parse_page("https://example.com/", page, "text/html")
         _check_equal((encoding, card["title"]), (encoding, text))
 
 
@@ -3284,7 +3350,7 @@ def test_meta_charset_scan_is_linear_and_follows_the_tokenizer():
     with _patched_globals(_xml_declared_encoding=recording):
         for name, prefix in hostile.items():
             started = time.monotonic()
-            _decode_html_head(prefix + b"\xe9x" * 10, "text/html")
+            _decode_head(prefix + b"\xe9x" * 10, "text/html")
             elapsed = time.monotonic() - started
             _check(elapsed < 1.0, f"{name}: decoding took {elapsed:.2f}s")
     _check(searched, "the guess never ran")
@@ -3293,7 +3359,7 @@ def test_meta_charset_scan_is_linear_and_follows_the_tokenizer():
     # (utf-16le: Python's plain "utf-16" refuses BOM-less input by itself.)
     page = b'<?xml version="1.0" encoding="utf-16le"?><title>caf\xe9 cr\xe8me</title>'
     _check_equal(len(page) % 2, 0)
-    _check_single_byte_decode(page, _decode_html_head(page, "text/html"))
+    _check_single_byte_decode(page, _decode_head(page, "text/html"))
 
 
 def test_charset_guess_survives_a_character_cut_by_the_prefix():
@@ -3304,7 +3370,7 @@ def test_charset_guess_survives_a_character_cut_by_the_prefix():
         # The premise: the sniff prefix ends mid-character.
         with _check_raises(UnicodeDecodeError, f"{encoding}: the prefix ends on a whole character"):
             prefix.decode(encoding)
-        card, _ = _parse_embed_metadata("https://example.com/", page, "text/html")
+        card, _ = _parse_page("https://example.com/", page, "text/html")
         _check_equal((encoding, card["title"][:len(text)]), (encoding, text))
 
 
@@ -3321,12 +3387,12 @@ def test_decode_html_head_guesses_from_a_bounded_prefix():
 
     head = b"<title>" + ("Café crème brûlée. " * 30000).encode("latin-1")[:500_000] + b"</title>"
     with _patched_globals(_charset_detector=lambda: RecordingDetector):
-        card, _ = _parse_embed_metadata("https://example.com/", head, "text/html")
+        card, _ = _parse_page("https://example.com/", head, "text/html")
         _check(card["title"].startswith("Café crème brûlée."), card["title"][:40])
         _check(guessed and max(guessed) <= HTML_CHARSET_SNIFF_BYTES, repr(guessed))
         # Valid UTF-8 needs no guess at all.
         guessed.clear()
-        _decode_html_head(("Café " * 100_000).encode(), "text/html")
+        _decode_head(("Café " * 100_000).encode(), "text/html")
         _check_equal(guessed, [])
 
 
@@ -3392,12 +3458,12 @@ def test_link_cards_work_without_beautifulsoup():
         "sys.modules['bs4'] = None  # any import of it now fails\n"
         f"sys.path.insert(0, {str(Path(bsky.__file__).resolve().parent)!r})\n"
         "import create_bsky_post as b\n"
-        f"card, _ = b._parse_embed_metadata('https://example.com/', {page!r}, 'text/html')\n"
+        f"card, _ = b._parse_embed_metadata('https://example.com/', b._HtmlHead({page!r}, None), 'text/html')\n"
         # No declaration at all: only the statistical guess can decode this.
         "guessed = []\n"
         "real = b._charset_detector\n"
         "b._charset_detector = lambda: guessed.append(1) or real()\n"
-        f"text = b._decode_html_head({b'<title>' + 'Привет мир'.encode('koi8-r') * 50!r}, None)\n"
+        f"text = b._decode_html_head(b._HtmlHead({b'<title>' + 'Привет мир'.encode('koi8-r') * 50!r}, None), None)\n"
         "print(card['title'], text[:7], guessed)\n"
     )
     completed = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True,
@@ -3416,30 +3482,19 @@ def test_low_confidence_charset_guesses_are_ignored():
     # chardet 7 reads this French page as MacCyrillic, at about 0.1.
     for confidence in (None, 0.0, 0.119, MIN_CHARSET_GUESS_CONFIDENCE - 0.001):
         with _patched_globals(_charset_detector=lambda c=confidence: detector(c)):
-            _check_equal(_decode_html_head(page, None), page.decode("cp1252"))
+            _check_equal(_decode_head(page, None), page.decode("cp1252"))
     for confidence in (MIN_CHARSET_GUESS_CONFIDENCE, 0.99):
         with _patched_globals(_charset_detector=lambda c=confidence: detector(c)):
-            _check_equal(_decode_html_head(page, None), page.decode("mac-cyrillic"))
+            _check_equal(_decode_head(page, None), page.decode("mac-cyrillic"))
     _check_equal(MIN_CHARSET_GUESS_CONFIDENCE, 0.2)
 
 
-def test_header_charset_settles_the_decode_before_any_meta_scan():
-    scanned: List[bytes] = []
-    real = _meta_charset
-
-    def recording(prefix: bytes) -> Optional[str]:
-        scanned.append(prefix)
-        return real(prefix)
-
+def test_header_charset_outranks_the_meta_charset():
     page = "<meta charset=utf-8><title>Привет</title>".encode("koi8-r")
-    with _patched_globals(_meta_charset=recording):
-        _check_equal(_decode_html_head(page, "text/html; charset=koi8-r"),
-                     page.decode("koi8-r"))
-        _check_equal(scanned, [])
-        # A header label that does not decode still lets the <meta> decide.
-        page = "<meta charset=koi8-r><title>Привет</title>".encode("koi8-r")
-        _check_equal(_decode_html_head(page, "text/html; charset=utf-8"), page.decode("koi8-r"))
-        _check_equal(len(scanned), 1)
+    _check_equal(_decode_head(page, "text/html; charset=koi8-r"), page.decode("koi8-r"))
+    # A header label that does not decode still lets the <meta> decide.
+    page = "<meta charset=koi8-r><title>Привет</title>".encode("koi8-r")
+    _check_equal(_decode_head(page, "text/html; charset=utf-8"), page.decode("koi8-r"))
 
 
 def test_content_type_charset_parse_is_bounded():
@@ -3459,11 +3514,11 @@ def test_content_type_charset_parse_is_bounded():
         started = time.monotonic()
         _check_equal(_charset_from_content_type(longest + "y"), None)
         _check_equal(_charset_from_content_type(hostile), None)
-        _decode_html_head(b"<title>T\xc3\xa9</title>", hostile)
+        _decode_head(b"<title>T\xc3\xa9</title>", hostile)
         _check(time.monotonic() - started < 1, "a long Content-Type was parsed")
     _check_equal(built, [])
     # The page still decodes by its other candidates.
-    _check_equal(_decode_html_head(b"<title>T\xc3\xa9</title>", hostile), "<title>Té</title>")
+    _check_equal(_decode_head(b"<title>T\xc3\xa9</title>", hostile), "<title>Té</title>")
 
 
 def test_charset_from_content_type():
@@ -3501,15 +3556,15 @@ def test_byte_order_mark_outranks_the_declared_charset():
         (b"\xfe\xff", "utf-16-be"),
     ):
         page = bom + "<head><title>Café</title></head>".encode(encoding)
-        card, _ = _parse_embed_metadata("https://example.com/", page, declared)
+        card, _ = _parse_page("https://example.com/", page, declared)
         _check_equal(card["title"], "Café")
     # Without a BOM the declared charset still decides, and a quoted
     # parameter cannot smuggle in a different one.
     page = "<head><title>Café</title></head>".encode("iso-8859-1")
-    card, _ = _parse_embed_metadata("https://example.com/", page, declared)
+    card, _ = _parse_page("https://example.com/", page, declared)
     _check_equal(card["title"], "Café")
     page = "<head><title>Café</title></head>".encode()
-    card, _ = _parse_embed_metadata(
+    card, _ = _parse_page(
         "https://example.com/", page, 'text/html; foo="x; charset=latin1"; charset=utf-8'
     )
     _check_equal(card["title"], "Café")
@@ -3598,7 +3653,7 @@ def test_embed_html_parse_is_budgeted():
         _external_card_metadata=metadata,
     ):
         started = time.monotonic()
-        card, thumb = _parse_embed_metadata(
+        card, thumb = _parse_page(
             "https://example.com/",
             b"<html><head><meta property='og:title' content='T'>"
             b"<meta property='og:image' content='/thumb.png'></head></html>",
@@ -3620,13 +3675,13 @@ def test_nested_page_titles_are_bounded():
     html = (b"<html><head><title>" + b"<span>" * 1200 + b"Nested title"
             + b"</span>" * 1200 + b"</title></head></html>")
     with _patched_globals(
-        _safe_download=lambda *_a, **_k: (html, "https://example.com/", "text/html"),
+        _safe_download=lambda *_a, **_k: (_page_head(html), "https://example.com/", "text/html"),
     ):
         embed = fetch_embed_url_card("https://pds.example", "token", "https://example.com/")
     # Raw text, as browsers show it: the markup is the title (trimmed).
     _check_equal(embed["external"]["title"], ("<span>" * 1200)[:MAX_EXTERNAL_TITLE_CHARS])
 
-    card, _ = _parse_embed_metadata(
+    card, _ = _parse_page(
         "https://example.com/", b"<title>" + b"a" * 100_000 + b"</title>", "text/html"
     )
     _check_equal(card["title"], "a" * MAX_EXTERNAL_TITLE_CHARS)
@@ -3637,7 +3692,7 @@ def test_embed_metadata_failures_degrade():
         raise RecursionError("pathological markup")
 
     with _patched_globals(
-        _safe_download=lambda *_a, **_k: (b"<title>text</title>", "https://example.com/", "text/html"),
+        _safe_download=lambda *_a, **_k: (_page_head(b"<title>text</title>"), "https://example.com/", "text/html"),
         _external_card_metadata=fail_metadata,
     ), _patched_attr(sys, "stderr", io.StringIO()):
         embed = fetch_embed_url_card("https://pds.example", "token", "https://example.com/")
@@ -3727,13 +3782,13 @@ def test_compressed_response_refused_with_unsafe_decoder():
             "expected unsafe decoder version to be refused",
             contains="urllib3 2.8.0 or newer",
         ):
-            _read_response_body(UnreadResponse(), 1024)
+            _read_body(UnreadResponse(), 1024)
 
     for encoding in ("br", "zstd", "gzip, deflate"):
         response = UnreadResponse()
         response.headers = {"Content-Encoding": encoding}
         with _check_raises(ValueError, "expected unsupported decoder to be refused"):
-            _read_response_body(response, 1024)
+            _read_body(response, 1024)
 
 
 def test_real_gzip_response_allocation_is_bounded():
@@ -3756,10 +3811,10 @@ def test_real_gzip_response_allocation_is_bounded():
     normal = response_for(gzip.compress(b"bounded decoded content"))
     try:
         if _urllib3_has_bounded_decoding():
-            _check_equal(_read_response_body(normal, 1024), b"bounded decoded content")
+            _check_equal(_read_body(normal, 1024), b"bounded decoded content")
         else:
             with _check_raises(ValueError, "expected old decoder to fail closed"):
-                _read_response_body(normal, 1024)
+                _read_body(normal, 1024)
     finally:
         normal.close()
 
@@ -3770,7 +3825,7 @@ def test_real_gzip_response_allocation_is_bounded():
         with _patched_globals(_urllib3_has_bounded_decoding=lambda: True), _check_raises(
             ValueError, "expected a padded coding to fail", contains="undecodable"
         ):
-            _read_response_body(padded, 1024)
+            _read_body(padded, 1024)
     finally:
         padded.close()
 
@@ -3781,7 +3836,7 @@ def test_real_gzip_response_allocation_is_bounded():
     tracemalloc.start()
     try:
         with _check_raises(ValueError, "expected expanded body to exceed the cap"):
-            _read_response_body(response, 4_000_000)
+            _read_body(response, 4_000_000)
         peak = tracemalloc.get_traced_memory()[1]
         _check(peak < 16 * 1024 * 1024, f"decoder exceeded allocation budget: {peak}")
     finally:
@@ -3846,7 +3901,7 @@ def test_real_redirect_bodies_stay_unread():
                         "GET", "http://example.test/xrpc/test",
                         timeout=10, operation="testing an offline redirect",
                     ) as response:
-                        _raise_for_xrpc(response, "test API")
+                        _check_xrpc(response, "test API")
                 _check_equal(len(calls), 1)
         _check_equal(redirect_body.bytes_read, 0)
         _check(redirect_body.closed, "unread redirect body was not closed")
@@ -4275,7 +4330,7 @@ def test_authenticated_diagnostics_never_reflect_remote_fields():
                     json.dumps({"error": "InvalidToken", "message": secret,
                                 "nested": [{"accessJwt": secret}]}).encode()):
             with _patched_attr(sys, "stderr", io.StringIO()) as stderr:
-                exc = _raised(XrpcError, lambda: _raise_for_xrpc(
+                exc = _raised(XrpcError, lambda: _check_xrpc(
                     _FakeRawResponse(401, raw), method, verbose=True))
             _check("HTTP 401" in str(exc))
             _check(secret not in str(exc) + stderr.getvalue() + _exit_message(exc))
@@ -4703,18 +4758,18 @@ def test_raise_for_xrpc_accepts_only_2xx():
         return resp
 
     for status in (200, 201, 204, 299):
-        _raise_for_xrpc(response(status), "test")
+        _check_xrpc(response(status), "test")
     for status in (100, 101, 199, 600, 999):
         with _check_raises(
             XrpcError, f"HTTP {status} passed as success", contains=f"HTTP {status}"
         ):
-            _raise_for_xrpc(response(status), "test")
+            _check_xrpc(response(status), "test")
 
 
 def _api_get(base: str, path: str = "/xrpc/x") -> Dict:
     with _open_api_response("GET", base + path, timeout=5, operation="test") as resp:
-        _raise_for_xrpc(resp, "test")
-        return _json_object(resp, "test")
+        _check_xrpc(resp, "test")
+        return _read_json(resp, "test")
 
 
 def test_api_session_pool_reuses_only_clean_sessions():
@@ -4825,7 +4880,7 @@ def test_api_session_with_unread_body_is_not_pooled():
         try:
             # Two warm Sessions: the second is leased while the first is out.
             with _open_api_response("GET", base + "/xrpc/x", timeout=5, operation="test") as resp:
-                _json_object(resp, "test")
+                _read_json(resp, "test")
                 _api_get(base)
             _check_equal(len(server["connections"]), 2)
             _check_equal(unread(base, "/xrpc/fail"), 400)
@@ -4849,7 +4904,7 @@ def test_api_session_with_unread_body_is_not_pooled():
         token = _API_SESSION_POOL.set(pool)
         try:
             with _open_api_response("GET", base + "/xrpc/x", timeout=5, operation="test") as resp:
-                _json_object(resp, "test")
+                _read_json(resp, "test")
                 _api_get(base)
             unread(base, "/xrpc/fail")
             server["connections"].clear()
@@ -5164,7 +5219,7 @@ def test_html_head_bytes():
         b"<title>t</title><header>h</header>",
     )
     _check_equal(len(_html_head_bytes(b"a" * (MAX_EMBED_HEAD_BYTES + 10))), MAX_EMBED_HEAD_BYTES)
-    card, _ = _parse_embed_metadata(
+    card, _ = _parse_page(
         "https://example.com/",
         _html_head_bytes(b"<head><title>Head title</title></head><body><title>Body</title>"),
         "text/html",
@@ -5188,7 +5243,7 @@ def test_html_head_bytes_follows_real_tags_only():
     ):
         page = b"<html><head>" + decoy + real + b"</head><body>x"
         _check_equal(_html_head_bytes(page), b"<html><head>" + decoy + real)
-        card, _ = _parse_embed_metadata("https://example.com/", _html_head_bytes(page), "text/html")
+        card, _ = _parse_page("https://example.com/", _html_head_bytes(page), "text/html")
         _check_equal(card["title"], "real")
     # Without </head>, the head ends at the first real <body>, even when a
     # "</head>" appears later: body markup must never feed the card.
@@ -5196,7 +5251,7 @@ def test_html_head_bytes_follows_real_tags_only():
     for body in (b"<body>", b"<BODY class=x>", b"<body/>", b"\n<body\n>"):
         page = b"<html><head><title>Real</title>" + body + spoof + b"<script>'</head>'</script>"
         _check_equal(_html_head_bytes(page), b"<html><head><title>Real</title>" + body.split(b"<")[0])
-        card, _ = _parse_embed_metadata("https://example.com/", _html_head_bytes(page), "text/html")
+        card, _ = _parse_page("https://example.com/", _html_head_bytes(page), "text/html")
         _check_equal(card["title"], "Real")
     # A self-closing text-only tag has no contents, and a malformed character
     # reference is just text: neither may stall the scan so that it misses
@@ -5209,7 +5264,7 @@ def test_html_head_bytes_follows_real_tags_only():
     ):
         page = b"<html><head>" + decoy + real + b"</head>" + body
         _check_equal(_html_head_bytes(page), b"<html><head>" + decoy + real)
-        card, _ = _parse_embed_metadata("https://example.com/", _html_head_bytes(page), "text/html")
+        card, _ = _parse_page("https://example.com/", _html_head_bytes(page), "text/html")
         _check_equal(card["description"], "")
         # BeautifulSoup itself drives html.parser with convert_charrefs off,
         # so it loses what follows a bare "&#<"; the head slice is still right.
@@ -5298,7 +5353,7 @@ def test_head_prefix_parses_tiny_chunks_in_linear_time():
     # The same through the real download path, the page ending mid-batch.
     page = b"<head><script>" + b"s" * 5000 + b"</script><title>T</title></head><body><title>B</title>"
     response = _ChunkedHtmlResponse([page[i:i + 20] for i in range(0, len(page), 20)])
-    _check_equal(_read_response_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True).data,
+    _check_equal(_read_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True).data,
                  page[:page.index(b"</head>")])
 
 
@@ -5394,40 +5449,31 @@ def test_head_boundary_offset_is_tracked_not_recounted():
 
 
 def test_each_start_tag_is_scanned_once():
-    scanned: List[int] = []
-    real = _start_tag_match_end
+    import html.parser
 
-    def counting(rawdata: str, i: int, limit: Optional[int] = None) -> int:
-        scanned.append(i)
-        return real(rawdata, i, limit)
+    scanned: List[str] = []
+    real = html.parser.HTMLParser.check_for_whole_start_tag
 
-    head = "<head><meta property=og:title content=A><title>T</title><meta name=x></head>"
-    with _patched_globals(_start_tag_match_end=counting):
-        if EXACT_START_TAG_SCAN:
-            meta, title = _card_metadata(head)
-            _check_equal((meta["og:title"], title), ("A", "T"))
-            _check_equal(len(scanned), 3)  # <head> skips the general scanner
-            _check_equal(len(set(scanned)), 3)
+    def counting(self: Any, i: int) -> int:
+        scanned.append(self.rawdata[i:i + 8])
+        return real(self, i)
+
+    with _patched_attr(html.parser.HTMLParser, "check_for_whole_start_tag", counting):
+        meta, title = _card_metadata(
+            "<head><meta property=og:title content=A><title>T</title><meta name=x></head>")
+        _check_equal((meta["og:title"], title), ("A", "T"))
+        _check_equal(len(scanned), 4)
         # An incomplete tag is answered once too, as html.parser would.
-        scanned.clear()
         parser = _CardMetadataParser()
-        parser.feed("<head><meta property=og:title content='A")
-        _check_equal(len(scanned), 1 if EXACT_START_TAG_SCAN else 0)
+        parser.feed("<head>")
+        scanned.clear()
+        parser.feed("<meta property=og:title content='A")
+        _check_equal(len(scanned), 1)
         parser.feed("'>")
         _check_equal(parser.by_property, {"og:title": "A"})
 
 
-def test_parsers_build_only_what_they_use():
-    parser = _CardMetadataParser()
-    parser.feed("<meta name=x>")
-    # The window parser exists only for an html.parser this script does not know.
-    _check((parser._window_parser is None) == EXACT_START_TAG_SCAN, "window parser built eagerly")
-    with _patched_globals(EXACT_START_TAG_SCAN=False):
-        parser = _CardMetadataParser()
-        parser.feed("<meta property=og:title content=A>")
-        _check(parser._window_parser is not None, "the fallback never built its window parser")
-        _check_equal(parser.by_property, {"og:title": "A"})
-    # Only the head-boundary parser tracks byte offsets.
+def test_only_the_offset_parser_tracks_positions():
     for cls in (_HeadBoundaryParser, _CardMetadataParser):
         _check(cls.updatepos is HTMLParser.updatepos, f"{cls.__name__} tracks offsets")
     _check(_HeadOffsetParser.updatepos is not HTMLParser.updatepos)
@@ -5455,12 +5501,17 @@ def test_plain_posts_start_no_threads():
         get_embed_ref=lambda *_a: {"$type": "app.bsky.embed.record"},
         fetch_embed_url_card=lambda *_a, **_k: {"$type": "app.bsky.embed.external"},
         _did_addressed_uri=lambda _pds, uri: uri,
+        _resolve_handles=lambda _pds, handles: dict.fromkeys(handles),
     )
-    for extra, threads in (({}, 0), ({"text": ""}, 0), ({"reply_to": "at://did:plc:a/app.bsky.feed.post/r"}, 2),
-                           ({"text": "", "reply_to": "at://did:plc:a/app.bsky.feed.post/r"}, 0),
-                           ({"embed_ref": "at://did:plc:a/app.bsky.feed.post/q"}, 2),
-                           ({"embed_ref": "at://did:plc:a/app.bsky.feed.post/q", "embed_url": "https://e"}, 4),
-                           ({"text": "", "embed_url": "https://e"}, 2)):
+    # With lookups to overlap: the login, the record and any embed, plus two
+    # more where the record or the embed itself has two parts.
+    for extra, threads in (({}, 0), ({"text": ""}, 0), ({"text": "a #tag, https://e.example a@b.c"}, 0),
+                           ({"text": "hi @alice.bsky.social"}, 2),
+                           ({"reply_to": "at://did:plc:a/app.bsky.feed.post/r"}, 4),
+                           ({"text": "", "reply_to": "at://did:plc:a/app.bsky.feed.post/r"}, 2),
+                           ({"embed_ref": "at://did:plc:a/app.bsky.feed.post/q"}, 3),
+                           ({"embed_ref": "at://did:plc:a/app.bsky.feed.post/q", "embed_url": "https://e"}, 5),
+                           ({"text": "", "embed_url": "https://e"}, 3)):
         started.clear()
         published.clear()
         args = argparse.Namespace(**dict(base, **extra))
@@ -5490,8 +5541,9 @@ def test_link_card_scans_for_the_head_once():
             super().__init__()
 
     @contextmanager
-    def fake_open(_url: str, _timeout: float):
-        yield response
+    def fake_open(_url: str):
+        with _streamed(response) as opened_response:
+            yield opened_response
 
     with _patched_globals(_open_pinned_response=fake_open, _HeadOffsetParser=CountingParser,
                           _attach_external_thumb=lambda *_a, **_k: None), \
@@ -5513,7 +5565,7 @@ def test_page_charset_must_name_a_character_set():
     for label in sorted(labels):
         for content_type, head in ((f"text/html; charset={label}", page),
                                    ("text/html", b'<meta charset="' + label.encode() + b'">' + page)):
-            text = _decode_html_head(head, content_type)
+            text = _decode_head(head, content_type)
             # Always text, never longer than its bytes: no codec inflates it.
             _check(isinstance(text, str) and len(text) <= len(head), f"{label}: {text!r}"[:200])
     for name in ("zlib", "bz2", "base64", "hex", "quopri", "rot_13", "uu", "idna", "punycode",
@@ -5521,19 +5573,19 @@ def test_page_charset_must_name_a_character_set():
         _check(_html_charset_codec(name) is None, f"{name} accepted as a charset")
     for name in ("utf-8", "utf-16le", "windows-1252", "latin-1", "shift_jis", "gb18030", "koi8-r"):
         _check(_html_charset_codec(name) is not None, f"{name} refused")
-    _check_equal(_decode_html_head(page, "text/html; charset=zlib"), page.decode())
+    _check_equal(_decode_head(page, "text/html; charset=zlib"), page.decode())
 
     # Behind the filter: a codec that slipped through still cannot raise past
     # the decode or hand back bytes.
     with _patched_globals(_html_charset_codec=codecs.lookup):
         for label in ("undefined", "zlib"):
             head = zlib.compress(page) if label == "zlib" else page
-            _check(isinstance(_decode_html_head(head, f"text/html; charset={label}"), str), label)
+            _check(isinstance(_decode_head(head, f"text/html; charset={label}"), str), label)
 
     # A compressed head declared charset=zlib is never inflated.
     bomb = zlib.compress(b"A" * 5_000_000)
     for content_type in ("text/html; charset=zlib", "text/html; charset=x-zlib", "text/html; charset=zip"):
-        _check(len(_decode_html_head(bomb, content_type)) <= len(bomb), content_type)
+        _check(len(_decode_head(bomb, content_type)) <= len(bomb), content_type)
 
     # And a hostile label costs the card nothing, end to end.
     for label in ("zlib", "bz2", "rot_13", "undefined", "base64", "hex", "idna", "quopri"):
@@ -5543,8 +5595,9 @@ def test_page_charset_must_name_a_character_set():
             response.headers.update(headers)
 
             @contextmanager
-            def fake_open(_url: str, _timeout: float):
-                yield response
+            def fake_open(_url: str):
+                with _streamed(response) as opened_response:
+                    yield opened_response
 
             with _patched_globals(_open_pinned_response=fake_open,
                                   _attach_external_thumb=lambda *_a, **_k: None), \
@@ -5560,23 +5613,23 @@ def test_html_head_only_reads_stop_at_the_head():
     chunks = [head + b"<body>"] + [filler] * 200  # about 13 MB declared
     declared = sum(map(len, chunks))
     response = _ChunkedHtmlResponse(chunks, declared)
-    _check_equal(_read_response_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True).data,
+    _check_equal(_read_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True).data,
                  head[:-len(b"</head>")])
     _check_equal(response.pulled, 1)
     # A plain read still refuses the declared size before reading anything.
     response = _ChunkedHtmlResponse(chunks, declared)
     with _check_raises(ValueError, "expected the declared size to be refused", contains="declares"):
-        _read_response_body(response, MAX_EMBED_HEAD_BYTES)
+        _read_body(response, MAX_EMBED_HEAD_BYTES)
     _check_equal(response.pulled, 0)
     # No boundary: stop once the window is full, never reading the rest.
     response = _ChunkedHtmlResponse([filler] * 200, declared)
-    _check_equal(len(_read_response_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True).data),
+    _check_equal(len(_read_body(response, MAX_EMBED_HEAD_BYTES, html_head_only=True).data),
                  MAX_EMBED_HEAD_BYTES)
     _check_equal(response.pulled, -(-MAX_EMBED_HEAD_BYTES // len(filler)))
     # The cap is the caller's max_bytes, not a fixed constant.
     for cap in (100, len(filler) + 7):
         response = _ChunkedHtmlResponse([filler] * 200, declared)
-        _check_equal(len(_read_response_body(response, cap, html_head_only=True).data), cap)
+        _check_equal(len(_read_body(response, cap, html_head_only=True).data), cap)
         _check_equal(response.pulled, -(-cap // len(filler)))
 
     # End to end: a page far above any whole-page cap still gets its card,
@@ -5584,8 +5637,9 @@ def test_html_head_only_reads_stop_at_the_head():
     response = _ChunkedHtmlResponse(chunks, declared)
 
     @contextmanager
-    def fake_open(_url: str, _timeout: float):
-        yield response
+    def fake_open(_url: str):
+        with _streamed(response) as opened_response:
+            yield opened_response
 
     with _patched_globals(_open_pinned_response=fake_open,
                           _attach_external_thumb=lambda *_a, **_k: None), \
@@ -5619,8 +5673,9 @@ def test_safe_download_refuses_non_html_before_reading_body():
         (None, True),
     ):
         @contextmanager
-        def fake_open(_url: str, _timeout: float):
-            yield FakeResponse(content_type)
+        def fake_open(_url: str):
+            with _streamed(FakeResponse(content_type)) as opened_response:
+                yield opened_response
 
         with _patched_globals(_open_pinned_response=fake_open):
             if allowed:
@@ -5964,7 +6019,7 @@ def test_pinned_adapter_failure_closes_the_session():
             _resolve_public_url=lambda url: _resolved(urlparse(url), ["93.184.216.34"]),
             _PinnedHTTPSAdapter=failing_adapter,
         ), _check_raises(type(failure), f"expected {failure!r} to propagate"):
-            with _open_pinned_response("https://example.com/", 5):
+            with _opened("https://example.com/", 5):
                 pass
         _check_equal([session.closed for session in sessions], [True])
 
@@ -6048,7 +6103,7 @@ def test_publish_post_settles_an_unusable_create_response():
 def test_deeply_nested_json_is_a_controlled_failure():
     nested = b"[" * 50_000 + b"]" * 50_000
     with _check_raises(ValueError, "expected deep nesting to fail", contains="non-JSON"):
-        _json_object(_FakeRawResponse(200, nested), "test")
+        _read_json(_FakeRawResponse(200, nested), "test")
     with _patched_api_session(_FakeRawResponse(200, b'{"did":' + nested + b"}")):
         _check(_resolve_handle("https://pds.example", "alice.test") is None)
     # An error body is only decoration: the status is still reported.
@@ -6092,7 +6147,7 @@ def test_abandoned_body_read_closes_its_response_and_session():
         with _open_api_response(
             "GET", "https://pds.example/xrpc/test", timeout=0.2, operation="testing"
         ) as resp:
-            _json_object(resp, "test")
+            _read_json(resp, "test")
     _check(reading.is_set(), "the body read never started")
     # Still in use by the abandoned worker, so nothing may be closed yet.
     _check(not response.closed and not session.closed, "closed while still in use")
@@ -6155,7 +6210,7 @@ def test_timed_out_error_body_keeps_status_and_defers_close():
         with _open_api_response(
             "GET", "https://pds.example/xrpc/test", timeout=0.2, operation="testing"
         ) as resp:
-            _raise_for_xrpc(resp, "test")
+            _check_xrpc(resp, "test")
     _check(reading.is_set(), "the body read never started")
     # The abandoned worker still reads the body, so the opener must not close
     # it even though the timeout was caught before reaching it.
@@ -6274,7 +6329,7 @@ def test_interrupted_api_response_is_left_to_its_worker():
             with _open_api_response(
                 "GET", "https://pds.example/xrpc/test", timeout=30, operation="testing"
             ) as resp:
-                _json_object(resp, "test")
+                _read_json(resp, "test")
         # The worker is still using both, so the unwind must not close them.
         _check(not session.closed, f"session closed while in use ({phase})")
         _check(not response.closed, f"response closed while in use ({phase})")
@@ -6323,7 +6378,7 @@ def test_interrupted_pinned_response_is_left_to_its_worker():
             KeyboardInterrupt, f"expected an interrupt ({phase})"
         ):
             with _network_deadline(30, subject="External download"):
-                with _open_pinned_response("https://example.com/", 30) as resp:
+                with _opened("https://example.com/", 30) as resp:
                     _read_response_body(resp, 1024)
         _check(not session.closed, f"session closed while in use ({phase})")
         _check(not response.closed, f"response closed while in use ({phase})")
@@ -6384,7 +6439,7 @@ def test_expired_deadline_closes_the_unused_session():
     ), _expired_outer_deadline(), _check_raises(
         DeadlineExceeded, "expected an expired download deadline"
     ):
-        with _open_pinned_response("https://example.com/", 30):
+        with _opened("https://example.com/", 30):
             raise AssertionError("no response should be yielded")
     _check(session.closed, "unused pinned session left open")
 
@@ -6503,7 +6558,7 @@ def test_image_worker_reply_must_be_an_object():
         for _ in range(3):
             with _check_raises(ValueError, "a non-object reply was accepted",
                                contains="Image decoder returned an unexpected JSON shape"):
-                _inspect_images_in_worker([b"x"])
+                _inspect_images_in_worker([b"x"], preflighted_formats=["PNG"])
 
 
 def test_image_worker_import_paths_leave_out_the_working_directory():
@@ -6517,7 +6572,7 @@ def test_image_worker_import_paths_leave_out_the_working_directory():
     with _patched_attr(sys, "path", ["", os.getcwd(), ".", elsewhere]), \
             _patched_globals(_stream_images_to_worker_process=recording_run), \
             _check_raises(ValueError, "expected the failed worker to be reported"):
-        _inspect_images_in_worker([b"x"])
+        _inspect_images_in_worker([b"x"], preflighted_formats=["PNG"])
     _check_equal(json.loads(commands[0][-1]), [elsewhere])
 
 
@@ -6597,7 +6652,7 @@ def test_failed_attempt_past_the_deadline_is_a_timeout():
             _check_raises(DeadlineExceeded, "expected a deadline error",
                           contains="timed out while connecting"):
         with _network_deadline(30, subject="External download"):
-            with _open_pinned_response("http://example.com/", timeout=9):
+            with _opened("http://example.com/", timeout=9):
                 pass
 
 
@@ -6695,7 +6750,7 @@ def test_download_deadline_runner_thread_start_failure_does_not_leak():
             pass
 
     class TrackingAdapter:
-        def __init__(self, _hostname: str, *, _prevalidated: bool) -> None:
+        def __init__(self, _hostname: str) -> None:
             pass
 
         def release(self) -> None:
@@ -6709,7 +6764,7 @@ def test_download_deadline_runner_thread_start_failure_does_not_leak():
             ), \
             _check_raises(RuntimeError, "expected pinned thread.start failure"):
         with _network_deadline(10, subject="External download"):
-            with _open_pinned_response("https://example.com/", timeout=10):
+            with _opened("https://example.com/", timeout=10):
                 pass
     _check_equal(closed_sessions, [True])
     _check_equal(released_adapters, [True])
@@ -6718,13 +6773,13 @@ def test_download_deadline_runner_thread_start_failure_does_not_leak():
 def test_html_charset_whatwg_aliases_guessed_replace_and_meta_boundary():
     # WHATWG aliases: iso-8859-1 -> windows-1252, shift_jis -> cp932, gb2312 -> gb18030.
     latin1_quotes = b'<html><head><meta charset="iso-8859-1"><title>\x93Hello\x94</title></head></html>'
-    _check_equal(_card_metadata(_decode_html_head(latin1_quotes, "text/html"))[1], "\u201cHello\u201d")
+    _check_equal(_card_metadata(_decode_head(latin1_quotes, "text/html"))[1], "\u201cHello\u201d")
 
     sjis_cp932 = b'<html><head><meta charset="shift_jis"><title>\x87\x40\x82\xa0</title></head></html>'
-    _check_equal(_card_metadata(_decode_html_head(sjis_cp932, "text/html"))[1], "\u2460\u3042")
+    _check_equal(_card_metadata(_decode_head(sjis_cp932, "text/html"))[1], "\u2460\u3042")
 
     gb_ext = b'<html><head><meta charset="gb2312"><title>\x81\x40\xb1\xb1\xbe\xa9</title></head></html>'
-    _check_equal(_card_metadata(_decode_html_head(gb_ext, "text/html"))[1], "\u4e02\u5317\u4eac")
+    _check_equal(_card_metadata(_decode_head(gb_ext, "text/html"))[1], "\u4e02\u5317\u4eac")
 
     # Guessed charsets (both XML declaration and statistical detector) fall back
     # to replacement + _mostly_decodes on a stray invalid byte instead of
@@ -6734,7 +6789,7 @@ def test_html_charset_whatwg_aliases_guessed_replace_and_meta_boundary():
         + "<head><title>日本語テスト</title>".encode("cp932")
         + b"<!-- \xff --></head>"
     )
-    _check_equal(_card_metadata(_decode_html_head(xml_jp, "text/html"))[1], "日本語テスト")
+    _check_equal(_card_metadata(_decode_head(xml_jp, "text/html"))[1], "日本語テスト")
 
     big_jp = (
         "<html><head><title>日本語テスト</title>".encode("cp932")
@@ -6742,7 +6797,7 @@ def test_html_charset_whatwg_aliases_guessed_replace_and_meta_boundary():
         + b"<!-- \xff --></head>"
     )
     _check(len(big_jp) > HTML_CHARSET_SNIFF_BYTES, "test head must exceed sniff prefix")
-    _check_equal(_card_metadata(_decode_html_head(big_jp, "text/html"))[1], "日本語テスト")
+    _check_equal(_card_metadata(_decode_head(big_jp, "text/html"))[1], "日本語テスト")
 
     # META_CONTENT_CHARSET_REGEX honours parameter boundaries.
     _check_equal(
@@ -6798,8 +6853,8 @@ def test_image_worker_body_does_not_depend_on_inspect_getsource():
         raise OSError("source code not available")
 
     with _patched_attr(_inspect, "getsource", forbidden_getsource):
-        body = _image_worker_body()
-        compile(_image_worker_program(), "<image worker>", "exec")
+        body = _image_worker_body(["PNG"])
+        compile(_image_worker_program(_image_worker_body(["PNG"])), "<image worker>", "exec")
         for name in _IMAGE_WORKER_FUNCTIONS:
             _check(f"def {name}(" in body, f"{name} missing from worker body")
         png = io.BytesIO()
@@ -6882,45 +6937,24 @@ def test_parse_uri_bsky_app_query_semicolon_and_whitespace():
             parse_uri(bad)
 
 
-def test_deadline_worker_pool_reuses_threads_and_detaches_abandoned():
-    created: List[str] = []
-    real_thread = threading.Thread
+def test_an_abandoned_operation_does_not_affect_the_next():
+    def running() -> List[Any]:
+        return [t for t in threading.enumerate() if t.name == "bsky-download-operation"]
 
-    class CountingThread(real_thread):
-        def start(self) -> None:
-            created.append(self.name)
-            super().start()
-
-    pool = _ApiSessionPool()
-    token = _API_SESSION_POOL.set(pool)
+    release = threading.Event()
     try:
-        with _patched_attr(threading, "Thread", CountingThread):
-            for index in range(10):
-                _check_equal(
-                    _run_before_download_deadline(
-                        lambda i=index: i, time.monotonic() + 5, "testing"
-                    ),
-                    index,
-                )
-            _check_equal(len(created), 1)
-
-            # An abandoned worker is never returned to the pool.
-            release = threading.Event()
-            with _check_raises(DeadlineExceeded, "expected timeout"):
-                _run_before_download_deadline(
-                    lambda: release.wait(5), time.monotonic() + 0.05, "stalled"
-                )
-            _check_equal(
-                _run_before_download_deadline(
-                    lambda: "fresh", time.monotonic() + 5, "after-abandon"
-                ),
-                "fresh",
+        with _check_raises(DeadlineExceeded, "expected timeout"):
+            _run_before_download_deadline(
+                lambda: release.wait(5), time.monotonic() + 0.05, "stalled"
             )
-            _check_equal(len(created), 2)
-            release.set()
+        for index in range(10):
+            _check_equal(
+                _run_before_download_deadline(lambda i=index: i, time.monotonic() + 5, "testing"),
+                index,
+            )
     finally:
-        _API_SESSION_POOL.reset(token)
-        pool.close()
+        release.set()
+    _wait_until(lambda: not running(), "operation threads to end")
 
 
 def test_read_response_body_enforces_deadline_between_chunks():
@@ -6938,14 +6972,14 @@ def test_read_response_body_enforces_deadline_between_chunks():
 
     with _network_deadline(0.05, subject="External download"), \
             _check_raises(DeadlineExceeded, "expected trickle body to time out"):
-        _read_response_body(TrickleResponse(), 1024)
+        _read_body(TrickleResponse(), 1024)
     # Give the abandoned trickle thread a moment to notice the expired deadline
     # and stop instead of draining all 50 chunks.
     time.sleep(0.08)
     _check(yielded < 10, f"abandoned reader drained {yielded} chunks past deadline")
 
 
-def test_link_card_reuses_head_prefix_meta_charset_without_second_scan():
+def test_link_card_uses_the_meta_charset_found_while_downloading():
     title = "Zażółć gęślą jaźń"
     page = (
         b"<html><head><meta charset='windows-1250'><title>"
@@ -6955,47 +6989,25 @@ def test_link_card_reuses_head_prefix_meta_charset_without_second_scan():
     response = _ChunkedHtmlResponse([page], len(page))
 
     @contextmanager
-    def fake_open(_url: str, _timeout: float):
-        yield response
-
-    def forbidden_meta_charset(_prefix: bytes) -> Optional[str]:
-        raise AssertionError("_meta_charset ran a redundant second pass")
+    def fake_open(_url: str):
+        with _streamed(response) as opened_response:
+            yield opened_response
 
     with _patched_globals(
         _open_pinned_response=fake_open,
-        _meta_charset=forbidden_meta_charset,
         _attach_external_thumb=lambda *_a, **_k: None,
     ):
         card = fetch_embed_url_card("https://pds.example", "token", "https://example.com/")
     _check_equal(card["external"]["title"], title)
 
-    # A <meta charset> straddling HTML_CHARSET_SNIFF_BYTES is ignored just as
-    # _meta_charset(head[:HTML_CHARSET_SNIFF_BYTES]) ignores it.
+    # A <meta charset> straddling HTML_CHARSET_SNIFF_BYTES is ignored, as it is
+    # when only the first HTML_CHARSET_SNIFF_BYTES are given.
     pad = b"<!-- " + b"x" * (HTML_CHARSET_SNIFF_BYTES - 15) + b" -->"
     straddling = pad + b'<meta charset="windows-1250"></head>'
     hp = _HeadPrefix(MAX_EMBED_HEAD_BYTES)
     hp.feed(straddling)
     hp.result()
     _check_equal(hp.meta_charset, _meta_charset(straddling[:HTML_CHARSET_SNIFF_BYTES]))
-
-
-def test_start_tag_match_end_fast_path_handles_long_quoted_values():
-    import html.parser as _html_parser
-
-    if not EXACT_START_TAG_SCAN:
-        return
-    installed = _html_parser.locatestarttagend_tolerant
-    for tag in (
-        '<a href="short">',
-        '<meta property="og:title" content="ok"/>',
-        '<a href="' + "x" * 700 + '">',
-        "<a href='" + "x" * 700 + "'>",
-        '<a href="foo>bar' + "z" * 700 + '" data-y="1">',
-        '<a href = "' + "x" * 700 + '" >',
-        '<a href="' + "x" * 700,
-    ):
-        expected = installed.match(tag, 0).end()
-        _check_equal((len(tag), _start_tag_match_end(tag, 0)), (len(tag), expected))
 
 
 def test_webp_anmf_and_png_ihdr_actl_preflight_skip_worker():
@@ -7115,47 +7127,12 @@ def test_image_worker_sets_rlimit_nofile_and_isolated_cwd():
 
     with _patched_globals(_stream_images_to_worker_process=recording_run), \
             _check_raises(ValueError, "expected failed worker"):
-        _inspect_images_in_worker([b"x"])
+        _inspect_images_in_worker([b"x"], preflighted_formats=["PNG"])
     _check(seen_cwds and seen_cwds[0] is not None, repr(seen_cwds))
     _check(str(Path(seen_cwds[0]).resolve()) != caller_cwd, repr(seen_cwds))
 
 
-def test_pooled_worker_interrupt_before_submit_and_timeout_subject():
-    # Interrupt between lease_worker() and submit(): worker is stopped and
-    # ownership remains with caller (on_abandon is not called).
-    pool = _ApiSessionPool()
-    token = _API_SESSION_POOL.set(pool)
-    try:
-        _check_equal(
-            _run_before_download_deadline(lambda: 1, time.monotonic() + 5, "warm"),
-            1,
-        )
-        events: List[str] = []
-        stopped: List[bool] = []
-        orig_submit = _DeadlineWorker.submit
-        orig_stop = _DeadlineWorker.stop
-
-        def interrupting_submit(self: Any, *_args: Any) -> None:
-            raise KeyboardInterrupt()
-
-        def tracking_stop(self: Any) -> None:
-            stopped.append(True)
-            orig_stop(self)
-
-        with _patched_attr(_DeadlineWorker, "submit", interrupting_submit), \
-                _patched_attr(_DeadlineWorker, "stop", tracking_stop), \
-                _check_raises(KeyboardInterrupt, "expected interrupt before submit"):
-            _run_before_download_deadline(
-                lambda: 2, time.monotonic() + 5, "interrupted",
-                dispose_abandoned=lambda _v: events.append("dispose"),
-                on_abandon=lambda: events.append("abandon"),
-            )
-        _check_equal(events, [])
-        _check_equal(stopped, [True])
-    finally:
-        _API_SESSION_POOL.reset(token)
-        pool.close()
-
+def test_body_read_timeout_names_the_callers_subject():
     # _read_response_body propagates the caller's timeout subject into the worker.
     class SlowChunkResp:
         headers: Dict[str, str] = {}
@@ -7167,13 +7144,13 @@ def test_pooled_worker_interrupt_before_submit_and_timeout_subject():
 
     with _network_deadline(0.03, subject="API request"):
         with _check_raises(DeadlineExceeded, "expected API timeout", contains="API request"):
-            _read_response_body(SlowChunkResp(), 1024)
+            _read_body(SlowChunkResp(), 1024)
 
 
 def test_json_limits_before_materialisation():
     for method, limit in API_RESPONSE_LIMITS.items():
         with _check_raises(ValueError, "excess body for " + method):
-            _json_object(_FakeRawResponse(200, b"{}" + b" " * limit), method)
+            _read_json(_FakeRawResponse(200, b"{}" + b" " * limit), method)
     with _patched_attr(json, "loads", lambda *_: (_ for _ in ()).throw(AssertionError("parsed"))):
         for raw in (b"[" * 65 + b"]" * 65, b"[" + b"{}," * 9000 + b"0]"):
             with _check_raises(ValueError, "excess structure"):
@@ -7222,16 +7199,18 @@ def test_html_parser_aborts_promptly_on_expired_deadline():
     for payload in (b"<head>" + b"<a>" * 300_000 + b"</head>", b"<head>" + b"<" * 900_000):
         # Expired deadline aborts _HeadPrefix and _card_metadata in milliseconds.
         started = time.monotonic()
-        hp = _HeadPrefix(MAX_EMBED_HEAD_BYTES)
-        hp.set_deadline(started - 1.0)
-        with _check_raises(DeadlineExceeded, "expected _HeadPrefix to abort on expired deadline"):
-            hp.feed(payload)
-        _check(time.monotonic() - started < 0.2, "_HeadPrefix did not abort promptly")
+        token = _DOWNLOAD_DEADLINE.set(started - 1.0)
+        try:
+            with _check_raises(DeadlineExceeded, "expected _HeadPrefix to abort on expired deadline"):
+                _HeadPrefix(MAX_EMBED_HEAD_BYTES).feed(payload)
+            _check(time.monotonic() - started < 0.2, "_HeadPrefix did not abort promptly")
 
-        started = time.monotonic()
-        with _check_raises(DeadlineExceeded, "expected _card_metadata to abort on expired deadline"):
-            _card_metadata(payload.decode("latin-1"), deadline=started - 1.0)
-        _check(time.monotonic() - started < 0.2, "_card_metadata did not abort promptly")
+            started = time.monotonic()
+            with _check_raises(DeadlineExceeded, "expected _card_metadata to abort on expired deadline"):
+                _card_metadata(payload.decode("latin-1"))
+            _check(time.monotonic() - started < 0.2, "_card_metadata did not abort promptly")
+        finally:
+            _DOWNLOAD_DEADLINE.reset(token)
 
 
 def test_remote_worker_verifies_loaded_pillow():
@@ -7246,11 +7225,11 @@ def test_remote_worker_verifies_loaded_pillow():
             inspect_image(raw, "remote", remote=True)
     # Exercise unverified and pre-release imports in the child itself.
     for version in (None, "13.0.0rc1", "12.0.0"):
-        program = _image_worker_program().replace(
+        program = _image_worker_program(_image_worker_body(["PNG"])).replace(
             "sys.path[:] = json.loads(sys.argv[4])",
             f"sys.path[:] = json.loads(sys.argv[4])\nimport PIL\nPIL.__version__ = {version!r}",
         )
-        _check(program != _image_worker_program())
+        _check(program != _image_worker_program(_image_worker_body(["PNG"])))
         with _patched_globals(_image_worker_program=lambda *_: program), _check_raises(
             ValueError, "unexpected worker version", contains="Remote thumbnails require"
         ):
@@ -7276,7 +7255,7 @@ def test_meta_charset_skips_unusable_labels_and_matches_quotes():
         hp.feed(page)
         hb = hp.result()
         _check_equal(hp.meta_charset, "windows-1250")
-        card, _ = _parse_embed_metadata(
+        card, _ = _parse_page(
             "https://example.com/", _HtmlHead(hb, hp.meta_charset), "text/html"
         )
         _check_equal(card["title"], title)
@@ -7390,7 +7369,7 @@ def test_pinned_response_host_header_omits_default_port_and_root_dot():
             _resolve_public_url=lambda u, a=addresses: _resolved(_parse_url(u), list(a)),
             _new_session=FakeSession,
         ):
-            with _open_pinned_response(url, timeout=5):
+            with _opened(url, timeout=5):
                 pass
         _check_equal(seen, [(expected_url, expected_host)])
 
@@ -7700,37 +7679,6 @@ def test_post_inputs_validated_once_and_supplied_batch_retained():
                 _check_equal(sum(call.args[0] == credential for call in utf8.call_args_list), 1)
 
 
-def test_simple_start_tag_fast_path_covers_unquoted_urls_and_matches_stdlib():
-    for tag, trailing in (
-        ("<link rel=canonical href=https://cdn.example.com/a/b?x=1&y=2>", 1),
-        ("<script src=/assets/app.js?v=1 defer>", 1),
-        ("<meta property=og:image content=https://cdn.example.com/img.jpg/>", 1),
-        ('<meta property="og:title" content="Hello"/>', 2),
-        ("<title/>", 1),
-        ("<br />", 1),
-    ):
-        fast = _SIMPLE_START_TAG.match(tag, 0)
-        _check(fast is not None, f"expected fast-path match for {tag!r}")
-        _check_equal(fast.end(), len(tag) - trailing)
-        if EXACT_START_TAG_SCAN:
-            _check_equal(
-                _start_tag_match_end(tag, 0),
-                html.parser.locatestarttagend_tolerant.match(tag, 0).end(),
-            )
-
-    if EXACT_START_TAG_SCAN:
-        for tricky in (
-            '<meta a=="1 >" b="2">',
-            "<div==/> rest",
-            "<meta a=b=c>",
-            "<meta / property=og:title content=hi>",
-        ):
-            _check_equal(
-                _start_tag_match_end(tricky, 0),
-                html.parser.locatestarttagend_tolerant.match(tricky, 0).end(),
-            )
-
-
 def test_worker_import_paths_and_zero_dict_meta_scanning():
     first = _worker_import_paths()
     second = _worker_import_paths()
@@ -7871,7 +7819,7 @@ def test_parse_embed_metadata_respects_outer_download_deadline():
     expired_tok = _DOWNLOAD_DEADLINE.set(time.monotonic() - 0.5)
     try:
         with _check_raises(DeadlineExceeded, "expected outer deadline to stop _parse_embed_metadata"):
-            _parse_embed_metadata("https://example.com/", b"<title>Hi</title>", "text/html")
+            _parse_page("https://example.com/", b"<title>Hi</title>", "text/html")
     finally:
         _DOWNLOAD_DEADLINE.reset(expired_tok)
 
@@ -7973,7 +7921,7 @@ def test_bloat_and_dead_code_cleanups_preserve_invariants():
 
     with _patched_globals(_ascii_hostname=counting_ascii, _new_session=FlakySession), \
             _patched_attr(socket, "getaddrinfo", fake_dns):
-        with _open_pinned_response("https://example.com/", timeout=5):
+        with _opened("https://example.com/", timeout=5):
             pass
     _check_equal(ascii_calls, ["example.com"])
 
@@ -8118,7 +8066,7 @@ def test_second_pass_performance_optimizations():
     with _patched_globals(
         _charset_detector=lambda: detector_calls.append(1) or _charset_detector()
     ):
-        decoded = _decode_html_head(cp1252_tail, "text/html")
+        decoded = _decode_head(cp1252_tail, "text/html")
         _check_equal(detector_calls, [])
         _check("\u201cSmart\u201d" in decoded, repr(decoded[-40:]))
         xml_latin2 = (
@@ -8126,7 +8074,7 @@ def test_second_pass_performance_optimizations():
             + ascii_pad
             + b"<title>Za\xbf\xf3\xb3\xe6</title>"
         )
-        decoded_xml = _decode_html_head(xml_latin2, None)
+        decoded_xml = _decode_head(xml_latin2, None)
         _check_equal(detector_calls, [])
         _check("Zażółć" in decoded_xml, repr(decoded_xml[-40:]))
 
@@ -8148,7 +8096,7 @@ def test_second_pass_performance_optimizations():
         + b"</head>"
     )
     with _patched_attr(_CardMetadataParser, "parse_starttag", counting_scan):
-        card, img = _parse_embed_metadata(
+        card, img = _parse_page(
             "https://example.com/", _HtmlHead(og_complete_head, None), "text/html"
         )
     _check_equal((card["title"], card["description"], img), ("Title", "Desc", "https://example.com/a.jpg"))
@@ -8162,7 +8110,7 @@ def test_second_pass_performance_optimizations():
         b'<meta property="og:title" content="ByProp">'
         b"</head>"
     )
-    card2, _ = _parse_embed_metadata("https://example.com/", name_then_prop_head, "text/html")
+    card2, _ = _parse_page("https://example.com/", name_then_prop_head, "text/html")
     _check_equal(card2["title"], "ByProp")
 
     # P3: Fast non-<meta> start-tag skipping avoids HTMLParser.parse_starttag
@@ -8222,27 +8170,7 @@ def test_second_pass_performance_optimizations():
     # Borderline short post and alt text still pass pre-flight validation.
     validate_args(make_cli_ns(text="Short caption", image=["a.jpg"], alt_text=["Short alt"], original_link_in_post=True, original_link_in_alt=True))
 
-    # P5: Fresh import skips compiling image worker functions until first image use,
-    # and normalize_service_url caches repeated normalizations.
-    lazy_probe = (
-        "import sys\n"
-        f"sys.path.insert(0, {str(Path(bsky.__file__).resolve().parent)!r})\n"
-        "import create_bsky_post as b\n"
-        "before = bool(b._image_preflight.cache_info().currsize)\n"
-        "fmt = b._image_preflight()[0](b'\\xff\\xd8\\xff\\xe0')\n"
-        "after = bool(b._image_preflight.cache_info().currsize)\n"
-        "print(before, fmt, after)\n"
-    )
-    completed = subprocess.run(
-        [sys.executable, "-B", "-c", lazy_probe],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    _check(completed.returncode == 0, completed.stderr[-1000:])
-    _check_equal(completed.stdout.strip(), "False JPEG True")
-
+    # P5: normalize_service_url caches repeated normalizations.
     bsky._normalize_service_url_cached.cache_clear()
     _check_equal(_api_url("https://bsky.social", "com.atproto.server.createSession"), "https://bsky.social/xrpc/com.atproto.server.createSession")
     _check_equal(_api_url("https://bsky.social", "com.atproto.repo.createRecord"), "https://bsky.social/xrpc/com.atproto.repo.createRecord")
@@ -8304,7 +8232,7 @@ def test_second_pass_security_fixes():
             worker_paths = _worker_import_paths()
         _check_equal(worker_paths, [resolved_site])
 
-    # S3: upload_file, _inspect_images_in_worker, prepare_images, and create_post
+    # S3: upload_file, prepare_images, and create_post
     # enforce programmatic bounds before network/worker execution.
     net_calls: List[Any] = []
     with _patched_globals(_open_api_response=lambda *a, **k: net_calls.append((a, k))):
@@ -8315,12 +8243,6 @@ def test_second_pass_security_fixes():
             with _check_raises(ValueError, "upload_file accepted invalid byte length", contains="bytes"):
                 upload_file("https://pds.example", "token", bad_bytes, "image/png")
     _check_equal(net_calls, [])
-
-    worker_spawns: List[Any] = []
-    with _patched_attr(subprocess, "Popen", lambda *a, **k: worker_spawns.append(1)):
-        with _check_raises(ValueError, "worker accepted >4 images", contains="At most"):
-            _inspect_images_in_worker([b"x"] * (MAX_IMAGES_PER_POST + 1))
-    _check_equal(worker_spawns, [])
 
     with tempfile.TemporaryDirectory() as tmpdir:
         p1 = Path(tmpdir) / "1.png"
@@ -8647,10 +8569,10 @@ def test_weak_cp932_requires_corroboration():
     detector = types.SimpleNamespace(detect=lambda _: {"encoding": "CP932", "confidence": 0.17})
     with _patched_globals(_charset_detector=lambda: detector):
         jp = "<title>日本語テスト</title>" + "<!--テスト-->" * 100
-        _check_equal(_decode_html_head(jp.encode("cp932"), None), jp)
+        _check_equal(_decode_head(jp.encode("cp932"), None), jp)
         western = b"<title>Caf\xe9 au lait</title>"
-        _check_equal(_decode_html_head(western, None), western.decode("cp1252"))
-        _check_equal(_decode_html_head(jp.encode("cp932"), "text/html; charset=windows-1252"),
+        _check_equal(_decode_head(western, None), western.decode("cp1252"))
+        _check_equal(_decode_head(jp.encode("cp932"), "text/html; charset=windows-1252"),
                      jp.encode("cp932").decode("cp1252", "replace"))
 
 
@@ -8682,35 +8604,17 @@ def test_duplicate_snapshots_share_validation_and_upload():
         _check_equal(sent, [(b"a", None)])
 
 
-def test_idle_deadline_worker_releases_job():
-    import gc
+def test_finished_deadline_operation_releases_its_job():
     import weakref
 
     class Payload:
         pass
 
-    pool = _ApiSessionPool()
-    token = _API_SESSION_POOL.set(pool)
-    idle = threading.Event()
-    original = pool.return_worker
-
-    def returned(worker):
-        result = original(worker)
-        idle.set()
-        return result
-
-    try:
-        with _patched_attr(pool, "return_worker", returned):
-            payload = Payload()
-            ref = weakref.ref(payload)
-            _run_before_download_deadline(lambda keep=payload: None, time.monotonic() + 5, "test")
-            del payload
-            _check(idle.wait(3))
-            gc.collect()
-            _check(ref() is None, "idle worker retained the last payload")
-    finally:
-        _API_SESSION_POOL.reset(token)
-        pool.close()
+    payload = Payload()
+    ref = weakref.ref(payload)
+    _run_before_download_deadline(lambda keep=payload: None, time.monotonic() + 5, "test")
+    del payload
+    _wait_until(lambda: ref() is None, "the last payload to be released")
 
 
 def test_cache_clones_after_unlock():
@@ -8818,12 +8722,12 @@ def test_image_worker_wait_fallback_and_timeout():
             proc.wait()
 
 
-def test_simple_tag_shortcut_matches_window_parser():
+def test_simple_tag_shortcut_matches_html_parser():
     for tag in ('<link rel="icon" href="a>b">', '<script src=x/>ignored</script>',
                 '<META property=og:title content=first>', '<link a=="b>c">',
                 '<style>body {color: red}</style>', '<title>A &amp; B</title>', '<link />'):
         head = "<head>" + tag + "<meta property=og:title content=last></head>"
-        with _patched_globals(EXACT_START_TAG_SCAN=False):
+        with _patched_globals(_FAST_SKIP_START_TAG=re.compile(r"(?!)")):
             expected = _card_metadata(head)
         for split in range(len(tag) + 1):
             parser = _CardMetadataParser()
@@ -8887,7 +8791,7 @@ def test_card_policy_blocks_publication_and_avoids_http_requests():
 
     def fake(url, *args, **kwargs):
         urls.append(url)
-        return b"<title>Preview</title>", url, "text/html"
+        return _page_head(b"<title>Preview</title>"), url, "text/html"
     with _offline_blob_dns(), _patched_attr(sys, "stderr", io.StringIO()) as err:
         with _patched_globals(_safe_download=fake):
             url = "http://public.example/path?ticket=dummy#fragment"
@@ -8950,6 +8854,432 @@ def test_assembly_cache_keeps_only_reference_fields():
         pool.close()
         _ASSEMBLY_STOP.reset(stop)
         _API_SESSION_POOL.reset(token)
+
+
+@contextmanager
+def _loopback_site(routes: Dict[str, tuple[int, Dict[str, str], bytes]]) -> Iterator[tuple[str, List[str]]]:
+    """Serve `routes` on loopback, let the downloader reach it, and log requests.
+
+    A real server, because http.client is what decodes header bytes as Latin-1.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requested: List[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requested.append(self.path)
+            status, headers, body = routes.get(self.path, (404, {}, b""))
+            self.send_response(status)
+            for name, value in {**headers, "Content-Length": str(len(body))}.items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with _patched_globals(
+            EXTERNAL_FETCH_PORTS={"http": server.server_port, "https": 443},
+            _is_public_unicast_address=lambda _address: True,
+        ):
+            yield f"http://127.0.0.1:{server.server_port}", requested
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_redirect_locations_are_percent_encoded():
+    page = (200, {"Content-Type": "text/html"}, b"<title>ok</title>")
+
+    def moved(raw: bytes) -> tuple[int, Dict[str, str], bytes]:
+        # send_header writes Latin-1: these are exactly the bytes on the wire.
+        return 302, {"Location": raw.decode("latin-1")}, b""
+
+    cases = {
+        "/日本?q=é".encode(): "/%E6%97%A5%E6%9C%AC?q=%C3%A9",
+        "/café".encode(): "/caf%C3%A9",
+        b"/caf\xe9": "/caf%E9",  # not UTF-8: the bytes themselves
+        b"/a b": "/a%20b",
+        b"/done%20already": "/done%20already",
+    }
+    for raw, target in cases.items():
+        with _loopback_site({"/start": moved(raw), target: page}) as (site, requested):
+            _, final_url, _ = _safe_download(site + "/start", 1_000)
+            _check_equal(requested, ["/start", target])
+            _check_equal(final_url, site + target)
+
+    # Only what follows the authority is encoded; controls stay refused, and so
+    # does anything invisible in the host.
+    class Redirect:
+        def __init__(self, location: str):
+            self.headers = {"Location": location}
+
+    host = _redirect_target(
+        Redirect("https://例え.jp/日".encode().decode("latin-1")), "https://example.com/"
+    )
+    _check_equal(host, "https://例え.jp/%E6%97%A5")
+    for bad in ("https://exa mple.com/", "https://ex\u202eample.com/", "/a\x1b[2J", "/50%"):
+        location = bad.encode().decode("latin-1")
+        with _check_raises(ValueError, f"expected {bad!r} to be refused"):
+            _parse_url(_redirect_target(Redirect(location), "https://example.com/"))
+
+
+def test_og_image_urls_are_percent_encoded():
+    picture = io.BytesIO()
+    Image.new("RGB", (4, 3)).save(picture, "PNG")
+    image = (200, {"Content-Type": "image/png"}, picture.getvalue())
+    for img_url, target in (
+        ("/my photo.png", "/my%20photo.png"),
+        ("写真.png", "/%E5%86%99%E7%9C%9F.png"),
+        ("/done%20already.png", "/done%20already.png"),
+    ):
+        card: Dict[str, Any] = {}
+        warned = io.StringIO()
+        with _loopback_site({target: image}) as (site, requested), _patched_globals(
+            upload_file=lambda _pds, _token, data, mimetype: (data, mimetype),
+            # The real worker insists on the pinned Pillow for remote images.
+            inspect_image=lambda *_a, **_k: {"mimetype": "image/png"},
+        ), contextlib.redirect_stderr(warned):
+            _attach_external_thumb(card, "https://pds.example", "token", site + "/page", img_url)
+        _check_equal((requested, warned.getvalue()), ([target], ""))
+        _check_equal(card, {"thumb": (picture.getvalue(), "image/png")})
+
+
+def test_hashtags_keep_new_emoji_and_flags_and_end_at_direction_marks():
+    def tags(text: str) -> List[tuple[str, str]]:
+        spans = parse_hashtags(text)
+        return list(zip([span["tag"] for span in spans], _facet_texts(text, spans)))
+
+    england = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+    # U+1FAE9 is Unicode 16 and U+10FFFD private use: unassigned or unnamed in
+    # some or all of Python's Unicode tables, but still part of the tag.
+    for tag in ("party\U0001fae9", "\U0001fae9", "England" + england, england, "logo\U0010fffd"):
+        _check_equal(tags(f"hi #{tag} x"), [(tag, "#" + tag)])
+    # Invisible direction marks, and a stray BOM, end the tag like a joiner.
+    for mark in "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff":
+        _check_equal(tags(f"#שלום{mark}! #b"), [("שלום", "#שלום"), ("b", "#b")])
+        _check_equal(tags(f"#{mark}a"), [])
+        _check(not _valid_tag_value("a" + mark), f"{mark!r} accepted in a tag")
+    # Still no controls, and nothing that is only digits and invisible text.
+    for bad in ("a\x00", "a\x9b", "a\ud800", "a b", "a\u2028"):
+        try:
+            accepted = _valid_tag_value(bad)
+        except UnicodeEncodeError:
+            accepted = False
+        _check(not accepted, f"{bad!r} accepted as a tag")
+    for bad in ("1\u2061", "\U000e0067", "1\U000e0067"):
+        _check_equal(tags("#" + bad), [])
+
+
+def test_mentions_inside_schemeless_urls_stay_plain_text():
+    for text in (
+        "medium.com/@alice.bsky.social",
+        "see www.example.com/?u=@alice.bsky.social ok",
+        "example.com/\u200e@alice.bsky.social",
+    ):
+        _check_equal((text, parse_mentions(text)), (text, []))
+    # Other punctuation before a mention is still fine.
+    for text in ("(@alice.bsky.social)", ".@alice.bsky.social", "cc:@alice.bsky.social",
+                 "“@alice.bsky.social”", "@alice.bsky.social/x"):
+        _check_equal((text, _facet_texts(text, parse_mentions(text))), (text, ["@alice.bsky.social"]))
+
+
+def test_jpeg_with_a_missing_secondary_image_is_accepted():
+    first = Image.effect_noise((40, 30), 50).convert("RGB")
+    exif = Image.Exif()
+    exif[274] = 6
+    buffer = io.BytesIO()
+    first.save(buffer, "MPO", save_all=True, append_images=[first.resize((20, 10))], exif=exif)
+    whole = buffer.getvalue()
+    second = whole.rindex(b"\xff\xd8\xff")
+    _check(second > 0, "the fixture has no second image")
+    expected = {"width": 30, "height": 40, "mimetype": "image/jpeg"}
+    # An editor dropped the second image but kept the index that lists it.
+    for data in (whole, whole[:second]):
+        _check_equal(inspect_image(data, "photo.jpg"), expected)
+    # The main image is still decoded in full.
+    with _check_raises(ValueError, "a truncated main image was accepted", contains="truncated"):
+        inspect_image(whole[:second - 200], "photo.jpg")
+
+
+def test_card_title_whitespace_is_collapsed():
+    def card(head: str) -> Dict[str, Any]:
+        return _external_card_metadata("https://example.com/", *_card_metadata(head))
+
+    _check_equal(card("<title>\n  My\r\n\t Page   Title\n</title>")["title"], "My Page Title")
+    _check_equal(
+        card('<meta property="og:title" content=" A\n   B ">')["title"], "A B"
+    )
+    # Before the length limit, which indentation must not use up.
+    _check_equal(card("<title>a" + " " * 400 + "b</title>")["title"], "a b")
+    # As in browsers, only ASCII whitespace collapses; a description keeps its lines.
+    _check_equal(card("<title>a\u3000\u3000b\xa0\xa0c</title>")["title"], "a\u3000\u3000b\xa0\xa0c")
+    _check_equal(
+        card('<meta name="description" content="one\n\ntwo">')["description"], "one\n\ntwo"
+    )
+
+
+def test_a_card_reuses_the_address_that_answered():
+    dead, live, spare = "93.184.216.34", "93.184.216.35", "93.184.216.36"
+    tried: List[str] = []
+
+    class Session:
+        def get(self, url: str, **_kwargs: Any) -> Any:
+            tried.append(urlparse(url).hostname)
+            if tried[-1] == dead:
+                raise requests.exceptions.ConnectTimeout("no route")
+            return argparse.Namespace(close=lambda: None)
+
+        def close(self) -> None:
+            pass
+
+    def fetch(url: str) -> None:
+        with _opened(url, 5):
+            pass
+
+    answers = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 80)) for ip in (dead, live, spare)]
+    with _patched_attr(socket, "getaddrinfo", lambda *_a, **_k: answers), \
+            _patched_globals(_new_session=Session):
+        cache: Dict[str, List[str]] = {}
+        token = _RESOLVED_ADDRESSES.set(cache)
+        try:
+            for url in ("http://example.com/", "http://example.com./r1", "http://example.com/i.png"):
+                fetch(url)
+        finally:
+            _RESOLVED_ADDRESSES.reset(token)
+        # One wait for the dead address, not one per request; none is dropped.
+        _check_equal(tried, [dead, live, live, live])
+        _check_equal(cache, {"example.com": [live, dead, spare]})
+        # Nothing is remembered outside a card.
+        tried.clear()
+        fetch("http://example.com/")
+        fetch("http://example.com/")
+        _check_equal(tried, [dead, live, dead, live])
+
+
+def _login_overlap_args(**changes: Any) -> argparse.Namespace:
+    return argparse.Namespace(**{**dict(
+        text="hello", handle="alice.test", password="secret", pds_url="https://gateway.example",
+        record_service_url="https://records.example", allow_insecure_pds=False, image=None,
+        alt_text=None, embed_url=None, embed_ref=None, reply_to=None, lang=None, verbose=False,
+    ), **changes})
+
+
+@contextmanager
+def _login_overlap_post(**names: Any) -> Iterator[None]:
+    """create_post with the network replaced: each test overrides what it watches."""
+    with _patched_globals(**{**dict(
+        bsky_login_session=lambda *_a: {
+            "accessJwt": "access", "refreshJwt": "refresh", "did": "did:plc:me"},
+        bsky_logout_session=lambda *_a: None,
+        _publish_post=lambda *_a, **_k: {"uri": "at://did:plc:me/app.bsky.feed.post/a", "cid": "c"},
+    ), **names}), _patched_attr(sys, "stdout", io.StringIO()), \
+            _patched_attr(sys, "stderr", io.StringIO()):
+        yield
+
+
+def test_blob_host_is_looked_up_during_the_uploads():
+    did, lookup_started = "did:plc:me", threading.Event()
+    asked: List[str] = []
+    overlapped: List[bool] = []
+    session = {"accessJwt": "access", "did": did, "didDoc": {"id": did, "service": [
+        {"id": "#atproto_pds", "type": "AtprotoPersonalDataServer",
+         "serviceEndpoint": "https://actual-pds.example"}]}}
+    media = {"$type": "app.bsky.embed.images", "images": [
+        {"alt": "", "image": {"mimeType": "image/png", "ref": {"$link": _raw_blob_cid(b"a")}}}]}
+    fails = False
+
+    def getaddrinfo(host: str, port: int, **_kwargs: Any) -> Any:
+        asked.append(host)
+        lookup_started.set()
+        if fails and host == "actual-pds.example":
+            raise socket.gaierror("no answer")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    def upload_images(*_args: Any) -> Dict:
+        overlapped.append(lookup_started.wait(2))
+        return media
+
+    args = _login_overlap_args(image=["a.png"], prepared_images=[_prepared_png()])
+    with _patched_attr(socket, "getaddrinfo", getaddrinfo), _login_overlap_post(
+        bsky_login_session=lambda *_a: session, upload_images=upload_images,
+    ):
+        create_post(args)
+        _check_equal((overlapped, asked), ([True], ["actual-pds.example"]))
+        # A failed lookup is not repeated: only the fallback origin is asked.
+        fails = True
+        asked.clear()
+        create_post(args)
+        _check_equal(asked, ["actual-pds.example", "gateway.example"])
+
+
+def test_lookups_overlap_login_and_uploads_wait_for_it():
+    page_read, record_built = threading.Event(), threading.Event()
+    events: List[Any] = []
+
+    def login(*_args: Any) -> Dict:
+        events.append((page_read.wait(2), record_built.wait(2)))
+        return {"accessJwt": "access", "did": "did:plc:me"}
+
+    def build_record(_args: Any) -> Dict:
+        record_built.set()
+        return {"$type": "app.bsky.feed.post", "text": "t"}
+
+    def download(url: str, *_args: Any, **_kwargs: Any) -> Any:
+        page_read.set()
+        if url.endswith(".png"):
+            return b"image", url, "image/png"
+        return _page_head(b'<meta property="og:image" content="/i.png">'), url, "text/html"
+
+    def upload_file(_pds: str, token: str, *_args: Any) -> Dict:
+        events.append(token)
+        return {"$type": "blob"}
+
+    with _login_overlap_post(
+        bsky_login_session=login, _build_post_record=build_record, _safe_download=download,
+        inspect_image=lambda *_a, **_k: {"mimetype": "image/png"}, upload_file=upload_file,
+    ):
+        create_post(_login_overlap_args(embed_url="https://example.com/"))
+    _check_equal(events, [(True, True), "access"])
+
+
+def test_a_failed_login_is_reported_first_and_uploads_nothing():
+    lookup_failed = threading.Event()
+    uploads: List[Any] = []
+
+    def login(*_args: Any) -> Dict:
+        lookup_failed.wait(2)
+        raise ValueError("Login failed")
+
+    def build_record(_args: Any) -> Dict:
+        lookup_failed.set()
+        raise ValueError("reply target missing")
+
+    for build in (build_record, lambda _args: {"text": "t"}):
+        with _login_overlap_post(
+            bsky_login_session=login, _build_post_record=build,
+            upload_images=lambda *a: uploads.append(a),
+            bsky_logout_session=lambda *_a: uploads.append("logout"),
+            _publish_post=lambda *_a, **_k: uploads.append("publish"),
+        ), _check_raises(ValueError, "a failed login was hidden", contains="Login failed"):
+            create_post(_login_overlap_args(image=["a"], prepared_images=[_prepared_png()]))
+    _check_equal(uploads, [])
+
+
+def test_a_failed_lookup_still_logs_out_the_session_being_opened():
+    lookup_failed = threading.Event()
+    seen: List[Any] = []
+
+    def login(*_args: Any) -> Dict:
+        _check(lookup_failed.wait(2), "login did not overlap the lookup")
+        time.sleep(0.1)  # let the failure cancel its siblings
+        # A real login waits here: cancelled, it would leave a live session.
+        with _network_deadline(5, subject="Login"):
+            body = _run_before_download_deadline(
+                lambda: {"accessJwt": "access", "refreshJwt": "refresh", "did": "did:plc:me"},
+                _DOWNLOAD_DEADLINE.get(), "logging in",
+            )
+        seen.append("login")
+        return body
+
+    def build_record(_args: Any) -> Dict:
+        lookup_failed.set()
+        raise ValueError("reply target missing")
+
+    with _login_overlap_post(
+        bsky_login_session=login, _build_post_record=build_record,
+        upload_images=lambda *_a: seen.append("upload"),
+        bsky_logout_session=lambda _pds, token: seen.append(token),
+        _publish_post=lambda *_a, **_k: seen.append("publish"),
+    ), _check_raises(ValueError, "the failed lookup was hidden", contains="reply target missing"):
+        create_post(_login_overlap_args(image=["a"], prepared_images=[_prepared_png()]))
+    _check_equal(seen, ["login", "refresh"])
+
+
+def test_chunked_pages_need_a_urllib3_that_bounds_them():
+    # Before 2.8.0 an endless chunk-size line is buffered without limit, 6.7 GB
+    # in the ten seconds a download may take, compressed or not.
+    html = {"Content-Type": "text/html"}
+    routes = {"/plain": (200, html, b"ok")}
+    for name, coding in (("/a", "chunked"), ("/b", "Chunked"), ("/c", "identity, chunked")):
+        routes[name] = (200, {**html, "Transfer-Encoding": coding}, b"2\r\nok\r\n0\r\n\r\n")
+    unread: List[Any] = []
+    with _loopback_site(routes) as (site, _):
+        for version in ("2.3.0", "2.7.0", "unknown"):
+            with _patched_globals(_URLLIB3_VERSION=version):
+                _check_equal(_safe_download(site + "/plain", 100)[0], b"ok")
+                with _patched_globals(_read_response_body=lambda *a, **_k: unread.append(a)):
+                    for name in ("/a", "/b", "/c"):
+                        with _check_raises(ValueError, f"{name} was read by urllib3 {version}",
+                                           contains="2.8.0"):
+                            _safe_download(site + name, 100)
+        _check_equal(unread, [])
+        with _patched_globals(_URLLIB3_VERSION="2.8.0"):
+            _check_equal(_safe_download(site + "/a", 100)[0], b"ok")
+
+    # An API reply is still read: refusing the answer to a createRecord that
+    # succeeded would leave a published post looking uncertain.
+    response = _FakeJsonResponse(200, {"did": "did:plc:me"})
+    response.headers = {"Transfer-Encoding": "chunked"}
+    with _patched_globals(_URLLIB3_VERSION="2.3.0"):
+        _check_equal(_read_json(response, "resolveHandle"), {"did": "did:plc:me"})
+
+
+def test_a_refused_login_answer_is_logged_out():
+    revoked: List[Any] = []
+
+    def login(**fields: Any) -> None:
+        body = {"accessJwt": "access", "refreshJwt": "refresh", "did": "did:plc:me", **fields}
+        with _patched_api_session(_FakeJsonResponse(200, body)), _patched_globals(
+            bsky_logout_session=lambda pds, token: revoked.append((pds, token)),
+        ):
+            bsky_login_session("https://pds.example", "alice", "secret")
+
+    for name, fields in (("did", {"did": "bad"}), ("did", {"did": None}),
+                         ("accessJwt", {"accessJwt": "a\r\nb"})):
+        revoked.clear()
+        with _check_raises(ValueError, f"{fields} was accepted", contains=name):
+            login(**fields)
+        _check_equal(revoked, [("https://pds.example", "refresh")])
+
+    # Nothing to revoke with, and a good login stays open.
+    revoked.clear()
+    for fields in ({"refreshJwt": "r\r\nX: y"}, {"refreshJwt": None, "did": "bad"}):
+        with _check_raises(ValueError, f"{fields} was accepted"):
+            login(**fields)
+    login()
+    _check_equal(revoked, [])
+
+
+def test_main_turns_off_crash_dumps():
+    import subprocess
+
+    try:
+        import resource  # noqa: F401
+    except ImportError:
+        return  # Windows writes no core files
+    program = (
+        "import ctypes, resource, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+        "import create_bsky_post as b\n"
+        "dumpable = lambda: (ctypes.CDLL(None).prctl(3, 0, 0, 0, 0)\n"
+        "                    if sys.platform == 'linux' else 0)\n"
+        "print(dumpable())\n"
+        "sys.argv = ['create_bsky_post.py']\n"
+        "try:\n    b.main()\n"
+        "except SystemExit:\n    pass\n"
+        "print(dumpable(), *resource.getrlimit(resource.RLIMIT_CORE))\n"
+    )
+    ran = subprocess.run([sys.executable, "-B", "-c", program],
+                         capture_output=True, text=True, timeout=60)
+    before, after = ran.stdout.splitlines() or ("", ran.stderr)
+    # Importing the module changes nothing for the program that imports it.
+    _check_equal(before, "1" if sys.platform == "linux" else "0")
+    _check_equal(after, "0 0 0")
 
 
 def run_self_tests() -> None:

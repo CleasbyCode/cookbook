@@ -162,7 +162,9 @@ does not refresh the session. After a validated login, if a refresh token
 is available, the helper attempts `com.atproto.server.deleteSession` on
 success or ordinary failure. Revocation is best effort. A warning means
 the session may remain valid until expiry. A keyboard interrupt during
-posting skips logout to avoid a further network wait.
+posting skips logout to avoid a further network wait. If the login answer is
+refused because a field is malformed, a usable refresh token in it is revoked
+before the error is reported.
 
 ```python
 def bsky_login_session(pds_url: str, handle: str, password: str) -> Dict:
@@ -182,13 +184,19 @@ def bsky_login_session(pds_url: str, handle: str, password: str) -> Dict:
     # lookup are checked against, so a blank or malformed token or a non-DID
     # value is refused here rather than sent on or echoed. None is quoted: two
     # are credentials. A missing refresh token only means no logout.
+    refresh_token = data.get("refreshJwt")
     if not _is_bearer_token(access_token):
-        raise ValueError("createSession response has a missing or malformed accessJwt")
-    if data.get("refreshJwt") is not None and not _is_bearer_token(data["refreshJwt"]):
-        raise ValueError("createSession response has a malformed refreshJwt")
-    if not _is_did(did):
-        raise ValueError("createSession response has a missing or malformed did")
-    return data
+        problem = "missing or malformed accessJwt"
+    elif refresh_token is not None and not _is_bearer_token(refresh_token):
+        problem = "malformed refreshJwt"
+    elif not _is_did(did):
+        problem = "missing or malformed did"
+    else:
+        return data
+    # The PDS did open a session: end it rather than leave it to expire.
+    if _is_bearer_token(refresh_token):
+        bsky_logout_session(pds_url, refresh_token)
+    raise ValueError(f"createSession response has a {problem}")
 ```
 
 Login refuses redirects and reads the response under a deadline and a size
@@ -344,6 +352,8 @@ The fork handles lookup failures and timeouts as unresolved mentions. It adds
   `@alice.com@bob.com` is left as plain text instead of being shortened to a
   different handle (`alice.bsky`, `alice.com`); the same word-boundary check
   applies after the candidate,
+* no mention directly after `/` or `=`, so a web address typed without its
+  scheme (`medium.com/@alice.bsky.social`) does not notify anyone,
 * case-insensitive deduplication, so the same handle mentioned twice is
   resolved once,
 * concurrent lookups (up to 8 at a time) sharing one 20-second overall budget,
@@ -376,8 +386,11 @@ from 1 to 65535 before it becomes a facet.
 New in the fork. Hashtags follow the official composer's rules: they support
 the fullwidth `＃` as well as `#`, end at whitespace or at an invisible
 character such as a zero-width space or joiner (so `#foo` followed by a
-zero-width space and `bar` tags `foo`), may not start with the emoji variation
-selector U+FE0F, strip trailing punctuation, and are rejected when made only
+zero-width space and `bar` tags `foo`). The fork also ends a tag at a BiDi
+mark or a stray BOM, so the U+200F that often follows a Hebrew or Arabic tag
+is not part of it. Emoji newer than Python's Unicode tables and flags spelled
+with format characters (England's, for example) are kept. Tags may not
+start with the emoji variation selector U+FE0F, strip trailing punctuation, and are rejected when made only
 of ASCII digits and punctuation. They also enforce the 64-grapheme / 640-byte
 lexicon limits with a conservative count. Nonspacing and enclosing combining
 marks extend the preceding cluster, but spacing marks are counted separately:
@@ -389,6 +402,7 @@ like `$TSLA` become tags too.
 HASHTAG_REGEX = re.compile(
     r"(^|\s)([#＃])(?!" "\ufe0f" r")([^\s"
     "\u00ad\u2060\u200a\u200b\u200c\u200d\u20e2"
+    "\ufeff\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"
     r"]+)"
 )
 CASHTAG_REGEX = re.compile(
@@ -508,21 +522,20 @@ passes parent-process preflight: magic-byte format detection plus PNG `IHDR`
 dimensions and `acTL` frame/total-pixel limits, WebP RIFF canvas dimensions
 and `ANMF` frame/total-pixel limits (because its native decoder can allocate
 canvas buffers during `Image.open()`, before Pillow returns dimensions to the
-caller), and GIF block-count limits. The preflighted formats are passed along
-so the worker skips repeating preflight, and the whole batch is decoded in one
-worker process.
+caller), and GIF block-count limits. The worker receives the detected formats
+and does not repeat preflight. The whole batch is decoded in one worker
+process.
 
 ```python
 def inspect_images(images: List[tuple[bytes, str]], *, remote: bool = False) -> List[Dict[str, Any]]:
     """Validate (bytes, source) pairs; the sources only label errors."""
     if not images:
         return []
-    preflight, _ = _image_preflight()
     preflighted_formats: List[str] = []
     for img_bytes, source in images:
         try:
             # This check runs before even starting a native decoder process.
-            preflighted_formats.append(preflight(img_bytes))
+            preflighted_formats.append(_preflight_image(img_bytes))
         except ValueError as exc:
             raise ValueError(f"Invalid image {source!r}: {exc}") from exc
     try:
@@ -554,6 +567,11 @@ five seconds per distinct image. Bytes arrive through a pipe in length-prefixed
 frames. The worker processes one image at a time, avoiding a second copy of
 the complete batch.
 
+Only the main image of a JPEG is decoded. Some phones and editors list
+secondary images (a depth map, a second lens) in its multi-picture index;
+nothing displays them, and an edited file can keep the index after losing the
+images it lists.
+
 The child starts with `-I -S -B` in an empty temporary directory. The
 restored import path excludes the caller's working directory and the
 script directory. The environment is restricted to `PATH`, `SYSTEMROOT`,
@@ -578,7 +596,13 @@ On Linux, `RLIMIT_CORE` can be ignored when the system pipes crash data to
 an external handler. Image bytes could then reach that handler. See
 [core(5)](https://man7.org/linux/man-pages/man5/core.5.html).
 
-The worker program contains shared preflight checks and decoder functions.
+The main script holds the password and session tokens, so when run from the
+command line it also sets `RLIMIT_CORE` to zero and, on Linux, marks itself
+non-dumpable, which covers piped crash data too. Both are best effort. A
+program that imports the module keeps its own settings.
+
+The worker program contains the decoder functions and the image dimension
+check it shares with the parent.
 It loads the detected format's Pillow plugin explicitly. On supported
 Linux systems the parent can wait for process exit using a PID file
 descriptor, with a timed wait as a fallback. In the earlier benchmark,
@@ -644,7 +668,9 @@ link for secrets before posting. The card uses `app.bsky.embed.external`.
 Enabling `--allow-http-preview` lets someone on the network influence the
 preview. For HTTPS pages the helper refuses HTTP redirects and HTTP
 thumbnails. A relative `og:image` is resolved with `urljoin` against the
-final page URL after redirects. The page and thumbnail use the same
+final page URL after redirects. Spaces and non-ASCII characters after the host
+are percent-encoded, here and in a redirect's `Location` (whose raw bytes are
+read as UTF-8), so `/my photo.jpg` is fetched. The page and thumbnail use the same
 [connection checks](#connection-pinning).
 
 ### Streaming the head
@@ -703,7 +729,8 @@ A second parser processes the decoded text without building a DOM. It
 keeps the first nonblank content for each recognised key, matching names
 case-insensitively and preferring `property=` over `name=`. The card uses
 `og:title` and `og:description`, with the first `<title>` and the
-`description` meta tag as fallbacks. Once all three Open Graph properties,
+`description` meta tag as fallbacks. As in browsers, each run of ASCII
+whitespace in the title, line breaks included, becomes one space. Once all three Open Graph properties,
 including `og:image`, have been captured, metadata extraction can stop.
 This early exit applies to parsing after the download.
 
@@ -715,18 +742,12 @@ tries to avoid combining marks and dangling zero-width joiners at the cut.
 It can still split a joined emoji, skin-tone sequence or flag.
 
 A start tag longer than 65,536 characters ends the parsed head at that
-tag. Simple tags use a possessive regular expression. For known parser
-versions, unusual tags are scanned one attribute at a time. Other versions
-use the installed parser over a bounded window. These checks limit large
-temporary allocations. The byte buffer, decoded text, parser state and
-charset detector can together use more memory than the retained bytes.
-
-In the earlier HTML benchmark, the two parsing passes and decoding for a
-945 KB synthetic head with late metadata took 124.9 ms before the shortcut
-and 85.3 ms with it. The test used 64 KiB chunks and eight runs per path.
-For a 795-byte head with early metadata, the difference was only 0.02 ms.
-A separate input with 10,000 unrelated meta tags was slightly slower with
-the experimental shortcut. The benefit depends on the markup.
+tag. The installed `html.parser` decides where each tag ends, working on a
+window of at most that length, which limits its temporary allocations. For
+simple tags whose attributes are not needed, a possessive regular expression
+then skips building the attribute list. The byte buffer, decoded text, parser
+state and charset detector can together use more memory than the retained
+bytes.
 
 The external thumbnail limit is 1,000,000 bytes. Before opening remote
 images the isolated worker checks that the imported Pillow version matches
@@ -772,7 +793,9 @@ can't pass validation with a public IP and then rebind the name to
 its redirects and its `og:image`), each host is resolved and validated only
 once, so a host met again (after an `http://` to `https://` redirect, or
 spelled with a trailing root dot, say)
-reuses those addresses rather than asking DNS a second time.
+reuses those addresses rather than asking DNS a second time. If the first
+address did not answer, later requests to that host start with the one that
+did.
 
 Only port 443 for HTTPS and port 80 for HTTP are permitted for link-card
 downloads. An explicit default port is allowed. The helper rejects any
@@ -849,8 +872,8 @@ can reuse a suitable session, and the pool closes when the run ends.
 Sessions reject cookies. External downloads use separate sessions pinned
 to the validated addresses.
 
-The pool keeps up to eight idle deadline workers. Abandoned workers are
-excluded. It also coalesces concurrent `resolveHandle` and `getRecord`
+Each operation with a deadline runs in its own daemon thread. The pool
+coalesces concurrent `resolveHandle` and `getRecord`
 lookups and caches results within a run. A lookup limited by another
 caller's deadline can be attempted again. Publication recovery reads the
 stored record separately to compare the full content.
@@ -864,8 +887,13 @@ plus one second per 32,000 bytes, allowing for an uplink of about
 256 kbit/s. A single 2,000,000-byte image gets 92.5 seconds. Concurrent
 uploads each use the combined size of the distinct blobs in the batch.
 
-The helper can overlap mention resolution, reply and quote lookups, and
-media preparation. Each concurrent group holds its task queue closed
+Login overlaps the work that needs no session: mention resolution, reply and
+quote lookups, and fetching a link card's page and thumbnail. Those requests
+can therefore be sent even if the login is then rejected. Uploads wait for the
+login, and nothing is published without it. A failed login is reported ahead
+of any other failure. A login in progress is never cancelled when a lookup
+fails, so the session it opens can still be revoked. The host for
+original-image links is looked up while the images upload. Each concurrent group holds its task queue closed
 until all its threads start. Partial startup failure cancels the group and
 joins the workers already started. A required task failure cancels queued
 lookups and outstanding network waits. Active requests may finish in the
@@ -873,8 +901,9 @@ background and their workers clean up the associated resources. The helper
 reports the first actual failure in task order ahead of cancellation errors.
 
 A stage with one active task runs in its caller's thread. A plain-text post
-without mentions needs no parallel assembly threads, but login, publication
-and logout still use deadline workers. Assembly threads are daemon threads
+without mentions has nothing to overlap, so it logs in first and needs no
+parallel assembly threads, but login, publication and logout still use
+those deadline threads. Assembly threads are daemon threads
 so an interrupt need not wait for outstanding requests to finish.
 
 ### Publication recovery
@@ -925,7 +954,9 @@ protect an application using an older unbounded decoder. It also fixes an
 infinite loop in chunked deflate streaming and unbounded buffering of a
 chunk-size line, both of which a hostile server could trigger. With an older
 or unrecognized urllib3, the script therefore refuses compressed responses
-before reading them. Requests use
+before reading them, and chunked ones from a page or thumbnail. It still reads
+a chunked reply from an API service: refusing the answer to a write could leave
+a published post looking uncertain. Requests use
 `Accept-Encoding: identity`, but gzip/x-gzip and deflate responses are supported
 with the patched decoder. Other codings, including optional Brotli backends,
 are refused. A declared `Content-Length` is an early size check only for

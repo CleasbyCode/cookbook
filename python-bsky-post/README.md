@@ -30,7 +30,9 @@ adding a download link, it checks the final text again before publication.
 
 The pins include Requests 2.34.2, urllib3 2.8.0, idna 3.20 and Pillow 13.0.0.
 The helper asks for uncompressed responses. It accepts gzip, x-gzip and
-deflate only with a recognised urllib3 version of at least 2.8.0. The isolated
+deflate only with a recognised urllib3 version of at least 2.8.0. With an older
+version, a link card also refuses chunked pages and thumbnails, which could
+otherwise exhaust memory. The isolated
 decoder requires exactly Pillow 13.0.0 for remote thumbnails. A version
 mismatch omits the thumbnail. Local attachments still undergo validation.
 
@@ -61,7 +63,9 @@ export ATP_AUTH_PASSWORD
 ```
 
 Processes launched from this shell inherit the password. Use
-`unset ATP_AUTH_PASSWORD` when you finish posting.
+`unset ATP_AUTH_PASSWORD` when you finish posting. The helper disables crash
+dumps for itself where the system allows it, so a crash does not write the
+password to disk.
 
 ## Usage
 
@@ -362,6 +366,7 @@ posting script's requirements.
   [worker isolation](posting-via-the-bluesky-api.md#worker-isolation-and-decoding).
   Pillow's pixel threshold is lowered to 40 million pixels.
   Animation is capped at 100 frames and 80 million total decoded pixels.
+  Only the main image of a multi-picture JPEG is decoded.
   EXIF orientation determines display dimensions, while the original bytes
   are uploaded unchanged.
 * **Output safety.** The helper escapes terminal controls, Unicode line
@@ -371,8 +376,9 @@ posting script's requirements.
 * **Optional work.** An unresolved mention stays plain text. Failure to
   retrieve a thumbnail omits it. The [link-card rules](posting-via-the-bluesky-api.md#website-card-embeds)
   explain when a blocked destination stops publication.
-* **Concurrent assembly.** Mention lookups, the reply and quote lookups, and
-  the image uploads or link card can overlap. The helper validates
+* **Concurrent assembly.** Login, mention lookups, the reply and quote
+  lookups, and the link card can overlap, so a linked page may be contacted
+  even if the login is then rejected. Uploads wait for the login. The helper validates
   and uploads identical image bytes once per post. Each attachment keeps its
   position, alt text and original link. A required failure cancels outstanding
   network waits and prevents publication. Each concurrent stage waits for
