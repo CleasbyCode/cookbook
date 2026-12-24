@@ -86,7 +86,7 @@ python3 create_bsky_post.py "Replying" --reply-to "at://did:plc:xxx/app.bsky.fee
 python3 create_bsky_post.py "Quoting this post" --embed-ref "https://bsky.app/profile/example.com/post/yyy"
 
 # quote post with attached media (record-with-media)
-python3 create_bsky_post.py "Quoted with media" --embed-ref "at://did:plc:xxx/app.bsky.feed.post/yyy" --image photo.jpg
+python3 create_bsky_post.py "Quoted media" --embed-ref "at://did:plc:xxx/app.bsky.feed.post/yyy" --image photo.jpg
 
 # language tags (at most 3)
 python3 create_bsky_post.py "สวัสดีชาวโลก! Hello World!" --lang th --lang en-US
