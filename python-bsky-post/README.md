@@ -96,7 +96,7 @@ python3 create_bsky_post.py "Quoted with media" \
 python3 create_bsky_post.py "สวัสดีชาวโลก! Hello World!" --lang th --lang en-US
 
 # add a clickable original-image download link directly in the post
-python3 create_bsky_post.py "Your post text" --image your_image.jpg --alt-text "your image alt-text" --original-link-in-post
+python3 create_bsky_post.py "post text" --image your_image.jpg --alt-text "image alt-text" --original-link-in-post
 ```
 
 For automation, keep options under your control. Pass arbitrary captions
